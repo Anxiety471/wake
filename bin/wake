@@ -85,25 +85,44 @@ def load():
     return rows
 
 
+PICK_STOPWORDS = frozenset(
+    "the and for with from that this bot bots it to of in on is an or at by be do me my we up no so as if".split()
+)
+
+
+def words_of(text):
+    return set(re.findall(r"\w+", text.lower()))
+
+
 def by_role(words, bots):
-    """Bots whose role text matches any of the words, best match first, private ones last."""
-    w = [x.lower() for x in words if x]
+    """(score, bot) for every bot whose role or name shares whole words with the query, best first,
+    private ones last within a score. Stopwords and one-letter words never count. Ties keep the
+    registry order: the caller decides from the scores, nothing here picks by name."""
+    want = {w for x in words for w in words_of(x) if len(w) >= 2 and w not in PICK_STOPWORDS}
     scored = []
     for b in bots:
-        hay = (b["role"] + " " + b["name"]).lower()
-        n = sum(1 for x in w if x in hay)
+        n = len(want & words_of(b["role"] + " " + b["name"]))
         if n:
-            scored.append((b["kind"] == "private", -n, b["alias"], b))
-    return [b for _, _, _, b in sorted(scored)]
+            scored.append((-n, b["kind"] == "private", b))
+    scored.sort(key=lambda t: t[:2])
+    return [(-s, b) for s, _, b in scored]
 
 
 def resolve(q, bots):
-    q = q.lower()
+    """The bot whose alias, id or full name is exactly q (case-insensitive), else None."""
+    q = q.strip().lower()
     for b in bots:
-        if q in (b["alias"], b["id"]):
+        if q in (b["alias"].lower(), b["id"].lower(), b["name"].lower()):
             return b
-    hits = [b for b in bots if q in b["name"].lower() or q in b["alias"]]
-    return hits[0] if len(hits) == 1 else None
+    return None
+
+
+def unknown_bot(q, bots):
+    """No exact match: show the roster so the caller picks a real bot, then exit non-zero."""
+    print(f"no bot matches {q!r}; pick one of:")
+    for b in bots:
+        print(f"  {b['alias']:<11} {b['name']:<34} {b['role'][:90]}")
+    sys.exit(1)
 
 
 def in_container():
@@ -1432,7 +1451,7 @@ if a.all:
     sys.exit(message_all(bots, a.all, a.source, a.event, a.level, a.ref, a.force))
 
 if a.list or a.who:
-    hits = by_role(a.who, bots) if a.who else bots
+    hits = [b for _, b in by_role(a.who, bots)] if a.who else bots
     if a.who and not hits:
         print("no bot has that role; run `wake --list`")
         sys.exit(1)
@@ -1449,15 +1468,16 @@ if a.info:
     b = resolve(a.info, bots)
     if not b:
         hits = by_role(a.info.replace(",", " ").split(), bots)
-        if len(hits) == 1:
-            b = hits[0]
+        top = [h for h in hits if h[0] == hits[0][0]] if hits else []
+        if len(top) == 1:
+            b = top[0][1]
         elif hits:
-            print("more than one bot matches; say which:")
-            for h in hits:
+            print("no single bot matches; say which:")
+            for _, h in hits:
                 print(f"  {h['alias']:<11} {h['name']:<30} {h['role'][:90]}")
-            sys.exit(0)
+            sys.exit(1)
         else:
-            sys.exit(f"no bot {a.info!r}; try `wake --list`")
+            unknown_bot(a.info, bots)
     print(f"{b['alias']} · {b['name']}")
     print(f"  id       {b['id']}")
     print(
@@ -1601,7 +1621,7 @@ if a.reply:
     )
 
 if a.ask:
-    b = resolve(a.ask, bots) or sys.exit("unknown bot; see wake --list")
+    b = resolve(a.ask, bots) or unknown_bot(a.ask, bots)
     if b["kind"] == "private" and not a.allow_private:
         sys.exit(f"{b['name']} is private; add --allow-private to override")
     words = ([a.target] if a.target else []) + a.message
@@ -1610,7 +1630,7 @@ if a.ask:
     sys.exit(ask(b, " ".join(words), a.wait, a.level, a.source, a.force, a.no_send, a.silent))
 
 if a.setup:
-    b = resolve(a.setup, bots) or sys.exit("unknown bot; see wake --list")
+    b = resolve(a.setup, bots) or unknown_bot(a.setup, bots)
     if b["kind"] == "private" and not a.allow_private:
         sys.exit(f"{b['name']} is private; add --allow-private to override")
     ensure_key(b, a.rotate)
