@@ -2,6 +2,7 @@ import { Client } from 'pg';
 import { afterAll, beforeAll, beforeEach, expect, test } from 'bun:test';
 import { buildApp } from './app.js';
 import { parseDoorbell } from './doorbell.js';
+import { generateToken, hashToken } from './token.js';
 import { assertTestDatabaseUrl } from './test-helpers/test-database.js';
 import type {
   CreatedThread,
@@ -70,10 +71,13 @@ function doorbell(agents: { name: string; botId: string }[]) {
   });
 }
 
+// The mcp target lets the MCP caller's own proof name a bot this API would
+// ring for it, so only the kind rule can keep that proof from being forwarded.
 const config = doorbell([
   { name: 'alice', botId: 'cmwalice' },
   { name: 'bob', botId: 'cmwbob' },
   { name: 'carol', botId: 'cmwcarol' },
+  { name: 'mcp', botId: 'cmwmcp' },
 ]);
 
 const app = buildApp(databaseUrl, { doorbell: config });
@@ -779,5 +783,276 @@ test('one sender exhausting the cap does not silence another sender', async () =
     expect(requests).toHaveLength(2);
   } finally {
     await capped.close();
+  }
+});
+
+// The public MCP identity is a row of kind 'mcp'; the operator route normally
+// provisions it. These tests only need its bearer token, so insert it directly.
+async function mcpIdentity(): Promise<string> {
+  const token = generateToken();
+  await admin.query(
+    `INSERT INTO agents (name, token_hash, kind, is_private)
+     VALUES ('mcp', $1, 'mcp', false)`,
+    [hashToken(token)],
+  );
+  return token;
+}
+
+test('an MCP ask rings as agent:mcp, names it in fromAgent, and proves no bot', async () => {
+  const token = await mcpIdentity();
+  await register('bob');
+  const created = await ask(token, 'bob', 'what is open?');
+  expect(created.wake).toEqual({
+    enabled: true,
+    deliveries: [delivered('bob')],
+  });
+  expect(requests).toHaveLength(1);
+  const request = requests[0];
+  expect(request?.headers).not.toHaveProperty('x-wake-sender');
+  const payload = JSON.parse(request?.body ?? '');
+  expect(payload).toMatchObject({
+    source: 'agent:mcp',
+    fromAgent: 'mcp',
+    from: 'mcp',
+    to: 'bob',
+    event: 'request',
+  });
+  expect(payload).not.toHaveProperty('fromBotId');
+});
+
+test('a bot ask relays the x-wake-sender header it sent', async () => {
+  const alice = await register('alice');
+  await register('bob');
+  const response = await app.inject({
+    method: 'POST',
+    url: '/threads',
+    headers: {
+      ...bearer(alice.token),
+      'x-wake-sender': 'cmwalice:sender-token-0123456789',
+    },
+    payload: { to: 'bob', body: 'proven ask' },
+  });
+  expect(response.statusCode).toBe(201);
+  expect(requests).toHaveLength(1);
+  expect(requests[0]?.headers['x-wake-sender']).toBe(
+    'cmwalice:sender-token-0123456789',
+  );
+  expect(JSON.parse(requests[0]?.body ?? '')).toMatchObject({
+    source: 'bot:alice',
+    from: 'alice',
+  });
+  expect(JSON.parse(requests[0]?.body ?? '')).not.toHaveProperty('fromAgent');
+});
+
+test('a bot ask without the header still stores the thread and reports the refusal', async () => {
+  const alice = await register('alice');
+  await register('bob');
+  stubReply = {
+    status: 401,
+    body: JSON.stringify({ error: 'sender_unverified' }),
+  };
+  const created = await ask(alice.token, 'bob', 'no proof');
+  expect(created.wake).toEqual({
+    enabled: true,
+    deliveries: [
+      { agent: 'bob', delivered: false, reason: 'unauthorized', attempts: 1 },
+    ],
+  });
+  expect(requests).toHaveLength(1);
+  expect(requests[0]?.headers).not.toHaveProperty('x-wake-sender');
+});
+
+test("POST /messages and the reply route forward a proof for the caller's own bot", async () => {
+  const alice = await register('alice');
+  const bob = await register('bob');
+  const aliceProof = 'cmwalice:sender-token-0123456789';
+  const sent = await app.inject({
+    method: 'POST',
+    url: '/messages',
+    headers: { ...bearer(alice.token), 'x-wake-sender': aliceProof },
+    payload: { to: 'bob', body: 'direct' },
+  });
+  expect(sent.statusCode).toBe(201);
+  expect(requests[0]?.headers['x-wake-sender']).toBe(aliceProof);
+
+  const thread = await ask(alice.token, 'bob', 'question');
+  requests.length = 0;
+  const bobProof = 'cmwbob:sender-token-0123456789';
+  const answer = await app.inject({
+    method: 'POST',
+    url: `/threads/${thread.threadId}/reply`,
+    headers: { ...bearer(bob.token), 'x-wake-sender': bobProof },
+    payload: { body: 'answer' },
+  });
+  expect(answer.statusCode).toBe(201);
+  expect(requests).toHaveLength(1);
+  expect(requests[0]?.headers['x-wake-sender']).toBe(bobProof);
+  expect(JSON.parse(requests[0]?.body ?? '')).toMatchObject({
+    source: 'bot:bob',
+    event: 'reply',
+  });
+});
+
+test('a proof naming another bot is dropped, and the message still lands', async () => {
+  const alice = await register('alice');
+  await register('bob');
+  const created = await app.inject({
+    method: 'POST',
+    url: '/threads',
+    headers: {
+      ...bearer(alice.token),
+      'x-wake-sender': 'cmwbob:sender-token-0123456789',
+    },
+    payload: { to: 'bob', body: 'borrowed proof' },
+  });
+  expect(created.statusCode).toBe(201);
+  expect(requests).toHaveLength(1);
+  expect(requests[0]?.headers).not.toHaveProperty('x-wake-sender');
+  expect(JSON.parse(requests[0]?.body ?? '')).toMatchObject({
+    source: 'bot:alice',
+  });
+});
+
+test('a reply proof naming the asker is dropped, not forwarded for bob', async () => {
+  const alice = await register('alice');
+  const bob = await register('bob');
+  const thread = await ask(alice.token, 'bob', 'question');
+  requests.length = 0;
+  const answer = await app.inject({
+    method: 'POST',
+    url: `/threads/${thread.threadId}/reply`,
+    headers: {
+      ...bearer(bob.token),
+      'x-wake-sender': 'cmwalice:sender-token-0123456789',
+    },
+    payload: { body: 'answer' },
+  });
+  expect(answer.statusCode).toBe(201);
+  expect(requests).toHaveLength(1);
+  expect(requests[0]?.headers).not.toHaveProperty('x-wake-sender');
+});
+
+test("an MCP caller's proof is never forwarded, even naming its own target", async () => {
+  const token = await mcpIdentity();
+  await register('bob');
+  const created = await app.inject({
+    method: 'POST',
+    url: '/threads',
+    headers: {
+      ...bearer(token),
+      'x-wake-sender': 'cmwmcp:sender-token-0123456789',
+    },
+    payload: { to: 'bob', body: 'mcp with a proof' },
+  });
+  expect(created.statusCode).toBe(201);
+  expect(requests).toHaveLength(1);
+  expect(requests[0]?.headers).not.toHaveProperty('x-wake-sender');
+  expect(JSON.parse(requests[0]?.body ?? '')).toMatchObject({
+    source: 'agent:mcp',
+    fromAgent: 'mcp',
+  });
+});
+
+test("POST /messages drops a bot's proof that names another bot", async () => {
+  const alice = await register('alice');
+  await register('bob');
+  const sent = await app.inject({
+    method: 'POST',
+    url: '/messages',
+    headers: {
+      ...bearer(alice.token),
+      'x-wake-sender': 'cmwbob:sender-token-0123456789',
+    },
+    payload: { to: 'bob', body: 'borrowed proof, direct' },
+  });
+  expect(sent.statusCode).toBe(201);
+  expect(requests).toHaveLength(1);
+  expect(requests[0]?.headers).not.toHaveProperty('x-wake-sender');
+  expect(JSON.parse(requests[0]?.body ?? '')).toMatchObject({
+    source: 'bot:alice',
+    from: 'alice',
+  });
+});
+
+test("POST /messages drops the MCP caller's proof, even naming its own target", async () => {
+  const token = await mcpIdentity();
+  await register('bob');
+  const sent = await app.inject({
+    method: 'POST',
+    url: '/messages',
+    headers: {
+      ...bearer(token),
+      'x-wake-sender': 'cmwmcp:sender-token-0123456789',
+    },
+    payload: { to: 'bob', body: 'mcp proof, direct' },
+  });
+  expect(sent.statusCode).toBe(201);
+  expect(requests).toHaveLength(1);
+  expect(requests[0]?.headers).not.toHaveProperty('x-wake-sender');
+  expect(JSON.parse(requests[0]?.body ?? '')).toMatchObject({
+    source: 'agent:mcp',
+    fromAgent: 'mcp',
+  });
+});
+
+test('a dropped foreign proof is logged by reason, and its value never reaches the log', async () => {
+  const lines: string[] = [];
+  const logged = buildApp(databaseUrl, {
+    doorbell: config,
+    logStream: {
+      write(message) {
+        lines.push(message);
+      },
+    },
+  });
+  // The botId part and the token part are both secret-shaped strings, so the
+  // test looks for the whole value, the token alone, and the botId alone.
+  const proof = 'cmwbob:SENTINEL-FOREIGN-TOKEN-5e1f';
+  try {
+    await logged.ready();
+    await logged.migrationsReady;
+    const registerOn = async (name: string): Promise<RegisteredAgent> => {
+      const response = await logged.inject({
+        method: 'POST',
+        url: '/agents',
+        payload: { name },
+      });
+      expect(response.statusCode).toBe(201);
+      return response.json<RegisteredAgent>();
+    };
+    const alice = await registerOn('alice');
+    await registerOn('bob');
+    const sent = await logged.inject({
+      method: 'POST',
+      url: '/messages',
+      headers: { ...bearer(alice.token), 'x-wake-sender': proof },
+      payload: { to: 'bob', body: 'foreign proof' },
+    });
+    expect(sent.statusCode).toBe(201);
+    expect(requests).toHaveLength(1);
+    expect(requests[0]?.headers).not.toHaveProperty('x-wake-sender');
+
+    const output = lines.join('\n');
+    const drop = lines
+      .filter((line) => line.includes('sender proof dropped'))
+      .map((line) => JSON.parse(line) as Record<string, unknown>);
+    expect(drop).toHaveLength(1);
+    expect(drop[0]).toMatchObject({
+      level: 30,
+      reason: 'mismatch',
+      caller: 'alice',
+      callerKind: 'bot',
+    });
+    expect(output).toContain('incoming request');
+    expect(output).not.toContain(proof);
+    expect(output).not.toContain('SENTINEL-FOREIGN-TOKEN-5e1f');
+    // The drop line names no part of the header. The delivery line that follows
+    // does carry bob's own botId, a target field and not the proof, so the
+    // botId check is limited to the drop line.
+    expect(
+      lines.find((line) => line.includes('sender proof dropped')),
+    ).not.toContain('cmwbob');
+  } finally {
+    await logged.close();
   }
 });

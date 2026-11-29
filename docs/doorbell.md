@@ -29,6 +29,7 @@ The rest of the route's contract (`apps/api/src/webhook.ts`,
 | `200 {ok:true, messageId, runId, seq}` | delivered | n/a |
 | `200 {ok:true, ignored:true}` | no active `webhookEnabled` routine | no (`no_routine`) |
 | `401` | bad bot id, no secret, or wrong bearer (uniform on purpose) | no (`unauthorized`) |
+| `401 {"error":"sender_unverified"}` | a payload claims a bot with no proven `X-Wake-Sender` (`WAKE_SENDER_REQUIRED=1`) | no (`unauthorized`) |
 | `413` | body over 64 KiB, checked before the bot lookup | no (`payload_too_large`) |
 | `429` | too many deliveries | no (`rate_limited`) |
 | other `4xx` | not a doorbell answer | no (`rejected`) |
@@ -69,6 +70,11 @@ the API, so the two payloads cannot share one hint (issue #96).
 
 - `event` is `message` for a plain message, `request` for a thread opened with
   `POST /threads`, and `reply` for `POST /threads/:id/reply`.
+- `source` depends on the caller's kind. A bot caller gives `bot:<name>`, and
+  nothing else is added. Any other caller, such as the public `mcp` identity,
+  gives `agent:<name>` with `fromAgent: <name>` beside it. `fromBotId` is never
+  sent. Labelling a non-bot as `bot:` is a claim that Rakazo refuses when it
+  requires a proven sender.
 - `ref` is `api-thread:<id>` for a `request`; it is empty for a plain message
   **and for a `reply`**. A reply cannot be answered, so it must not look
   answerable. The prefix is deliberately not the CLI's `thread:`: that id is in
@@ -116,6 +122,48 @@ the API, so the two payloads cannot share one hint (issue #96).
 - The API reads at most 16 KiB of the response and does not follow redirects.
   A 3xx is a configuration error (`http://` instead of `https://`) and is
   reported as `rejected`, never retried.
+
+## Proving the sender
+
+The webhook key a wake travels with belongs to the **recipient**, so the
+`Authorization` header says who may be woken, not who sent the message. A
+sender is proven by its own token, and the API only passes that proof along:
+
+```
+X-Wake-Sender: <botId>:<token>
+```
+
+The API forwards the caller's inbound `x-wake-sender` header on a ring only
+when all of these hold, and drops it otherwise:
+
+- the caller is a bot (`kind: bot`); the MCP identity never forwards a proof;
+- the value, trimmed, splits on its **first** `:` into a bot id of 1 to 64
+  characters and a non-empty token, with no whitespace or control character
+  anywhere (Rakazo's own rule, `parseWakeSenderHeader`, also splits on the first
+  colon, so a token may contain `:`);
+- the bot id it names is the bot id this API rings for that same caller (its
+  `WAKE_DOORBELL_BOTS` target, matched by agent name case-insensitively). A proof
+  naming another bot is not forwarded, even if that bot's token is real.
+
+A dropped proof is not an error: no header is sent, the message is stored, and
+Rakazo refuses the claim as below. A dropped proof is logged at info as
+`sender proof dropped`, with its reason (`kind`, `shape`, `no_target` or
+`mismatch`), the caller's name (`caller`) and its kind (`callerKind`); the header
+value, and any part of it, is never logged. The API does not verify the token; Rakazo does. The header is
+redacted from request logs, so a token never appears in the incoming-request
+line.
+
+With `WAKE_SENDER_REQUIRED=1`, Rakazo refuses a payload that claims a bot
+(`source` starting with `bot:`, or a `fromBotId`) without a proven
+`X-Wake-Sender` before any delivery. The refusal is
+`401 {"error":"sender_unverified"}`, is not retried, and reaches the sender as
+`unauthorized` in the delivery report. The message is still stored.
+
+A bot-originated `POST /threads` or `POST /threads/:id/reply` carries no sender
+proof yet: `bin/wake` answers through this route with its agent token or reply
+token and sends no `x-wake-sender`. Rakazo therefore refuses that ring until the
+CLI sends the header. This is a follow-up, not part of the change that added the
+forwarding.
 
 ## Configuration
 

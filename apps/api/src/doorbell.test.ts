@@ -12,6 +12,8 @@ import {
   parseDoorbellUrl,
   replyHint,
   ringDoorbell,
+  senderHeaderOf,
+  senderProofFor,
   type DoorbellLogger,
   type DoorbellSettings,
 } from './doorbell.js';
@@ -91,6 +93,7 @@ function wakeBody(): Uint8Array {
     doorbellPayload({
       messageId: '11111111-1111-1111-1111-111111111111',
       from: 'alice',
+      fromKind: 'bot',
       to: 'bob',
       body: 'hello',
       event: 'message',
@@ -228,6 +231,7 @@ describe('doorbellPayload', () => {
     const payload = doorbellPayload({
       messageId: 'm1',
       from: 'alice',
+      fromKind: 'bot',
       to: 'bob',
       body: 'hello',
       event: 'message',
@@ -254,6 +258,7 @@ describe('doorbellPayload', () => {
     const payload = doorbellPayload({
       messageId: 'm4',
       from: 'alice',
+      fromKind: 'bot',
       to: 'bob',
       body: 'are you there?',
       event: 'request',
@@ -272,6 +277,7 @@ describe('doorbellPayload', () => {
     const payload = doorbellPayload({
       messageId: 'm2',
       from: 'alice',
+      fromKind: 'bot',
       to: 'bob',
       body: 'why is CI red?',
       event: 'request',
@@ -292,6 +298,7 @@ describe('doorbellPayload', () => {
     const payload = doorbellPayload({
       messageId: 'm3',
       from: 'bob',
+      fromKind: 'bot',
       to: 'alice',
       body: 'because billing',
       event: 'reply',
@@ -305,6 +312,221 @@ describe('doorbellPayload', () => {
     expect(payload.detail).toBe('reply on thread thread-1: because billing');
     // wake --reply from the asker is a 409: the asker cannot answer its own ask.
     expect(payload.detail).not.toContain('wake --reply');
+  });
+});
+
+describe('doorbellPayload sender kind', () => {
+  const base = {
+    messageId: 'm5',
+    to: 'bob',
+    body: 'ping',
+    event: 'message' as const,
+    threadId: null,
+    time: new Date('2026-11-14T16:00:00.000Z'),
+  };
+
+  test('the MCP identity is agent:mcp with fromAgent and no fromBotId', () => {
+    const payload = doorbellPayload({ ...base, from: 'mcp', fromKind: 'mcp' });
+    expect(payload.source).toBe('agent:mcp');
+    expect(payload.fromAgent).toBe('mcp');
+    expect(payload).not.toHaveProperty('fromBotId');
+    expect(payload.from).toBe('mcp');
+  });
+
+  test('a bot keeps bot:<name> and carries no fromAgent', () => {
+    const payload = doorbellPayload({
+      ...base,
+      from: 'alice',
+      fromKind: 'bot',
+    });
+    expect(payload.source).toBe('bot:alice');
+    expect(payload).not.toHaveProperty('fromAgent');
+    expect(payload).not.toHaveProperty('fromBotId');
+  });
+});
+
+describe('senderHeaderOf', () => {
+  test('trims the outer whitespace and keeps a valid proof', () => {
+    expect(senderHeaderOf('  cmwalice:tok  ')).toBe('cmwalice:tok');
+    expect(senderHeaderOf('cmwalice:tok\n')).toBe('cmwalice:tok');
+  });
+
+  test('a token may itself contain colons: only the first one splits', () => {
+    expect(senderHeaderOf('cmwalice:abc:def')).toBe('cmwalice:abc:def');
+  });
+
+  test('accepts a 64 character bot id and rejects 65', () => {
+    const id = 'a'.repeat(64);
+    expect(senderHeaderOf(`${id}:tok`)).toBe(`${id}:tok`);
+    expect(senderHeaderOf(`${'a'.repeat(65)}:tok`)).toBeUndefined();
+  });
+
+  test('absent, blank and non-string values are undefined', () => {
+    for (const value of [undefined, null, '', '   ', 42, ['cmwalice:tok']]) {
+      expect(senderHeaderOf(value)).toBeUndefined();
+    }
+  });
+
+  test('malformed shapes are undefined', () => {
+    for (const value of [
+      'cmwalice', // no colon
+      ':tok', // empty bot id
+      '   :tok', // empty bot id once trimmed
+      'cmwalice:', // empty token
+      'cmwalice:   ', // empty token once trimmed
+      'cmw alice:tok', // whitespace inside the bot id
+      'cmwalice:to k', // whitespace inside the token
+      'cmwal\u0007ice:tok', // control character
+    ]) {
+      expect(senderHeaderOf(value)).toBeUndefined();
+    }
+  });
+});
+
+describe('senderProofFor', () => {
+  const config = parseDoorbell({
+    WAKE_DOORBELL_BOTS: JSON.stringify({
+      alice: { botId: 'cmwalice', secret: SECRET },
+      mcp: { botId: 'cmwmcp', secret: SECRET },
+    }),
+    WAKE_DOORBELL_URL: 'http://127.0.0.1:9/api/v1/bots',
+  });
+
+  function recorder(): {
+    log: DoorbellLogger;
+    lines: Array<Record<string, unknown>>;
+  } {
+    const lines: Array<Record<string, unknown>> = [];
+    return {
+      lines,
+      log: {
+        info: (fields) => {
+          lines.push(fields);
+        },
+        warn: () => undefined,
+      },
+    };
+  }
+
+  test('forwards a bot proof naming that bot, matched case-insensitively', () => {
+    const { log, lines } = recorder();
+    expect(
+      senderProofFor(
+        config,
+        { name: 'alice', kind: 'bot' },
+        'cmwalice:tok',
+        log,
+      ),
+    ).toBe('cmwalice:tok');
+    expect(
+      senderProofFor(
+        config,
+        { name: 'Alice', kind: 'bot' },
+        'cmwalice:tok',
+        log,
+      ),
+    ).toBe('cmwalice:tok');
+    expect(lines).toHaveLength(0);
+  });
+
+  test('drops a proof naming another bot', () => {
+    const { log } = recorder();
+    expect(
+      senderProofFor(config, { name: 'alice', kind: 'bot' }, 'cmwmcp:tok', log),
+    ).toBeUndefined();
+  });
+
+  test('never forwards for the mcp kind, even naming its own target', () => {
+    const { log, lines } = recorder();
+    expect(
+      senderProofFor(config, { name: 'mcp', kind: 'mcp' }, 'cmwmcp:tok', log),
+    ).toBeUndefined();
+    expect(lines).toEqual([
+      { reason: 'kind', caller: 'mcp', callerKind: 'mcp' },
+    ]);
+  });
+
+  test('drops a bot with no doorbell target, and no doorbell at all', () => {
+    const { log } = recorder();
+    expect(
+      senderProofFor(
+        config,
+        { name: 'carol', kind: 'bot' },
+        'cmwcarol:tok',
+        log,
+      ),
+    ).toBeUndefined();
+    expect(
+      senderProofFor(null, { name: 'alice', kind: 'bot' }, 'cmwalice:tok', log),
+    ).toBeUndefined();
+  });
+
+  test('drops a malformed header even when its bot id matches', () => {
+    const { log, lines } = recorder();
+    expect(
+      senderProofFor(config, { name: 'alice', kind: 'bot' }, 'cmwalice', log),
+    ).toBeUndefined();
+    expect(lines).toEqual([
+      { reason: 'shape', caller: 'alice', callerKind: 'bot' },
+    ]);
+  });
+
+  test('reports each drop reason, and never the header value', () => {
+    const cases: Array<{
+      caller: { name: string; kind: 'bot' | 'mcp' };
+      value: string;
+      reason: string;
+    }> = [
+      {
+        caller: { name: 'mcp', kind: 'mcp' },
+        value: 'cmwmcp:tok',
+        reason: 'kind',
+      },
+      {
+        caller: { name: 'alice', kind: 'bot' },
+        value: 'cmwalice',
+        reason: 'shape',
+      },
+      {
+        caller: { name: 'carol', kind: 'bot' },
+        value: 'cmwcarol:tok',
+        reason: 'no_target',
+      },
+      {
+        caller: { name: 'alice', kind: 'bot' },
+        value: 'cmwbob:tok',
+        reason: 'mismatch',
+      },
+    ];
+    for (const { caller, value, reason } of cases) {
+      const { log, lines } = recorder();
+      expect(senderProofFor(config, caller, value, log)).toBeUndefined();
+      expect(lines).toEqual([
+        { reason, caller: caller.name, callerKind: caller.kind },
+      ]);
+      expect(JSON.stringify(lines)).not.toContain(value);
+    }
+  });
+
+  test('logs nothing when no header was sent, or no doorbell is configured', () => {
+    // The guard runs before the kind check, so an absent header is silent for
+    // the MCP identity too, not only for a bot.
+    const callers: Array<{ name: string; kind: 'bot' | 'mcp' }> = [
+      { name: 'alice', kind: 'bot' },
+      { name: 'mcp', kind: 'mcp' },
+    ];
+    for (const caller of callers) {
+      for (const value of [undefined, '', '   ']) {
+        const { log, lines } = recorder();
+        expect(senderProofFor(config, caller, value, log)).toBeUndefined();
+        expect(lines).toHaveLength(0);
+      }
+    }
+    const { log, lines } = recorder();
+    expect(
+      senderProofFor(null, { name: 'alice', kind: 'bot' }, 'cmwbob:tok', log),
+    ).toBeUndefined();
+    expect(lines).toHaveLength(0);
   });
 });
 
@@ -340,6 +562,36 @@ describe('ringDoorbell', () => {
         messageId: '11111111-1111-1111-1111-111111111111',
         ref: '',
       });
+    } finally {
+      stub.close();
+    }
+  });
+
+  test('sends X-Wake-Sender only when the caller forwarded one', async () => {
+    const stub = startStub(() => ({
+      status: 200,
+      body: JSON.stringify({ ok: true, messageId: 'm', runId: 'r', seq: 1 }),
+    }));
+    try {
+      await ringDoorbell(settings(stub.url), TARGET, {
+        idempotencyKey: 'message-2',
+        body: wakeBody(),
+        senderHeader: 'cmwalice:sender-token-0123456789',
+      });
+      await ringDoorbell(settings(stub.url), TARGET, {
+        idempotencyKey: 'message-3',
+        body: wakeBody(),
+      });
+      expect(stub.requests).toHaveLength(2);
+      expect(stub.requests[0]?.headers['x-wake-sender']).toBe(
+        'cmwalice:sender-token-0123456789',
+      );
+      expect(stub.requests[1]?.headers).not.toHaveProperty('x-wake-sender');
+      // The other headers are the same whether or not a sender was proven.
+      expect(stub.requests[1]?.headers['authorization']).toBe(
+        `Bearer ${SECRET}`,
+      );
+      expect(stub.requests[1]?.headers['idempotency-key']).toBe('message-3');
     } finally {
       stub.close();
     }
@@ -616,6 +868,7 @@ describe('notifyMessage', () => {
   const message = {
     messageId: '11111111-1111-1111-1111-111111111111',
     from: 'alice',
+    fromKind: 'bot' as const,
     body: 'hello',
     event: 'message' as const,
     threadId: null,
