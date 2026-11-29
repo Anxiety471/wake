@@ -129,6 +129,38 @@ test('request logs redact the thread reply token', async () => {
   }
 });
 
+test('request logs redact the sender proof', async () => {
+  const lines: string[] = [];
+  const logged = buildApp(
+    'postgres://switchboard_user:s3cret-pass@127.0.0.1:1/unreachable_test',
+    {
+      logStream: {
+        write(message) {
+          lines.push(message);
+        },
+      },
+    },
+  );
+  const sentinel = 'SENTINEL-SENDER-TOKEN-4c2d';
+  try {
+    // X-Wake-Sender is `<botId>:<token>`: the token is a bot's sender secret, so
+    // the incoming-request line must not carry it, on any route that takes it.
+    const response = await logged.inject({
+      method: 'POST',
+      url: '/messages',
+      headers: { 'x-wake-sender': `cmwalice:${sentinel}` },
+      payload: { to: 'bob', body: 'hi' },
+    });
+    expect(response.statusCode).toBe(401);
+    const output = lines.join('\n');
+    expect(output).toContain('incoming request');
+    expect(output).not.toContain(sentinel);
+    expect(output).toContain('"x-wake-sender":"[Redacted]"');
+  } finally {
+    await logged.close();
+  }
+});
+
 test('GET /agents returns 503 when postgres accepts and never replies', async () => {
   const sockets = new Set<Socket>();
   const server = createServer((socket) => {

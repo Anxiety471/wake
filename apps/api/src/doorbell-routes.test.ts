@@ -71,10 +71,13 @@ function doorbell(agents: { name: string; botId: string }[]) {
   });
 }
 
+// The mcp target lets the MCP caller's own proof name a bot this API would
+// ring for it, so only the kind rule can keep that proof from being forwarded.
 const config = doorbell([
   { name: 'alice', botId: 'cmwalice' },
   { name: 'bob', botId: 'cmwbob' },
   { name: 'carol', botId: 'cmwcarol' },
+  { name: 'mcp', botId: 'cmwmcp' },
 ]);
 
 const app = buildApp(databaseUrl, { doorbell: config });
@@ -859,32 +862,93 @@ test('a bot ask without the header still stores the thread and reports the refus
   expect(requests[0]?.headers).not.toHaveProperty('x-wake-sender');
 });
 
-test('POST /messages and the reply route forward the sender header', async () => {
+test("POST /messages and the reply route forward a proof for the caller's own bot", async () => {
   const alice = await register('alice');
   const bob = await register('bob');
-  const header = 'cmwalice:sender-token-0123456789';
+  const aliceProof = 'cmwalice:sender-token-0123456789';
   const sent = await app.inject({
     method: 'POST',
     url: '/messages',
-    headers: { ...bearer(alice.token), 'x-wake-sender': ` ${header} ` },
+    headers: { ...bearer(alice.token), 'x-wake-sender': aliceProof },
     payload: { to: 'bob', body: 'direct' },
   });
   expect(sent.statusCode).toBe(201);
-  expect(requests[0]?.headers['x-wake-sender']).toBe(header);
+  expect(requests[0]?.headers['x-wake-sender']).toBe(aliceProof);
 
+  const thread = await ask(alice.token, 'bob', 'question');
+  requests.length = 0;
+  const bobProof = 'cmwbob:sender-token-0123456789';
+  const answer = await app.inject({
+    method: 'POST',
+    url: `/threads/${thread.threadId}/reply`,
+    headers: { ...bearer(bob.token), 'x-wake-sender': bobProof },
+    payload: { body: 'answer' },
+  });
+  expect(answer.statusCode).toBe(201);
+  expect(requests).toHaveLength(1);
+  expect(requests[0]?.headers['x-wake-sender']).toBe(bobProof);
+  expect(JSON.parse(requests[0]?.body ?? '')).toMatchObject({
+    source: 'bot:bob',
+    event: 'reply',
+  });
+});
+
+test('a proof naming another bot is dropped, and the message still lands', async () => {
+  const alice = await register('alice');
+  await register('bob');
+  const created = await app.inject({
+    method: 'POST',
+    url: '/threads',
+    headers: {
+      ...bearer(alice.token),
+      'x-wake-sender': 'cmwbob:sender-token-0123456789',
+    },
+    payload: { to: 'bob', body: 'borrowed proof' },
+  });
+  expect(created.statusCode).toBe(201);
+  expect(requests).toHaveLength(1);
+  expect(requests[0]?.headers).not.toHaveProperty('x-wake-sender');
+  expect(JSON.parse(requests[0]?.body ?? '')).toMatchObject({
+    source: 'bot:alice',
+  });
+});
+
+test('a reply proof naming the asker is dropped, not forwarded for bob', async () => {
+  const alice = await register('alice');
+  const bob = await register('bob');
   const thread = await ask(alice.token, 'bob', 'question');
   requests.length = 0;
   const answer = await app.inject({
     method: 'POST',
     url: `/threads/${thread.threadId}/reply`,
-    headers: { ...bearer(bob.token), 'x-wake-sender': header },
+    headers: {
+      ...bearer(bob.token),
+      'x-wake-sender': 'cmwalice:sender-token-0123456789',
+    },
     payload: { body: 'answer' },
   });
   expect(answer.statusCode).toBe(201);
   expect(requests).toHaveLength(1);
-  expect(requests[0]?.headers['x-wake-sender']).toBe(header);
+  expect(requests[0]?.headers).not.toHaveProperty('x-wake-sender');
+});
+
+test("an MCP caller's proof is never forwarded, even naming its own target", async () => {
+  const token = await mcpIdentity();
+  await register('bob');
+  const created = await app.inject({
+    method: 'POST',
+    url: '/threads',
+    headers: {
+      ...bearer(token),
+      'x-wake-sender': 'cmwmcp:sender-token-0123456789',
+    },
+    payload: { to: 'bob', body: 'mcp with a proof' },
+  });
+  expect(created.statusCode).toBe(201);
+  expect(requests).toHaveLength(1);
+  expect(requests[0]?.headers).not.toHaveProperty('x-wake-sender');
   expect(JSON.parse(requests[0]?.body ?? '')).toMatchObject({
-    source: 'bot:bob',
-    event: 'reply',
+    source: 'agent:mcp',
+    fromAgent: 'mcp',
   });
 });

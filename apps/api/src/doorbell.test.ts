@@ -12,6 +12,8 @@ import {
   parseDoorbellUrl,
   replyHint,
   ringDoorbell,
+  senderHeaderOf,
+  senderProofFor,
   type DoorbellLogger,
   type DoorbellSettings,
 } from './doorbell.js';
@@ -340,6 +342,90 @@ describe('doorbellPayload sender kind', () => {
     expect(payload.source).toBe('bot:alice');
     expect(payload).not.toHaveProperty('fromAgent');
     expect(payload).not.toHaveProperty('fromBotId');
+  });
+});
+
+describe('senderHeaderOf', () => {
+  test('trims the outer whitespace and keeps a valid proof', () => {
+    expect(senderHeaderOf('  cmwalice:tok  ')).toBe('cmwalice:tok');
+    expect(senderHeaderOf('cmwalice:tok\n')).toBe('cmwalice:tok');
+  });
+
+  test('a token may itself contain colons: only the first one splits', () => {
+    expect(senderHeaderOf('cmwalice:abc:def')).toBe('cmwalice:abc:def');
+  });
+
+  test('accepts a 64 character bot id and rejects 65', () => {
+    const id = 'a'.repeat(64);
+    expect(senderHeaderOf(`${id}:tok`)).toBe(`${id}:tok`);
+    expect(senderHeaderOf(`${'a'.repeat(65)}:tok`)).toBeUndefined();
+  });
+
+  test('absent, blank and non-string values are undefined', () => {
+    for (const value of [undefined, null, '', '   ', 42, ['cmwalice:tok']]) {
+      expect(senderHeaderOf(value)).toBeUndefined();
+    }
+  });
+
+  test('malformed shapes are undefined', () => {
+    for (const value of [
+      'cmwalice', // no colon
+      ':tok', // empty bot id
+      '   :tok', // empty bot id once trimmed
+      'cmwalice:', // empty token
+      'cmwalice:   ', // empty token once trimmed
+      'cmw alice:tok', // whitespace inside the bot id
+      'cmwalice:to k', // whitespace inside the token
+      'cmwal\u0007ice:tok', // control character
+    ]) {
+      expect(senderHeaderOf(value)).toBeUndefined();
+    }
+  });
+});
+
+describe('senderProofFor', () => {
+  const config = parseDoorbell({
+    WAKE_DOORBELL_BOTS: JSON.stringify({
+      alice: { botId: 'cmwalice', secret: SECRET },
+      mcp: { botId: 'cmwmcp', secret: SECRET },
+    }),
+    WAKE_DOORBELL_URL: 'http://127.0.0.1:9/api/v1/bots',
+  });
+
+  test('forwards a bot proof naming that bot, matched case-insensitively', () => {
+    expect(
+      senderProofFor(config, { name: 'alice', kind: 'bot' }, 'cmwalice:tok'),
+    ).toBe('cmwalice:tok');
+    expect(
+      senderProofFor(config, { name: 'Alice', kind: 'bot' }, 'cmwalice:tok'),
+    ).toBe('cmwalice:tok');
+  });
+
+  test('drops a proof naming another bot', () => {
+    expect(
+      senderProofFor(config, { name: 'alice', kind: 'bot' }, 'cmwmcp:tok'),
+    ).toBeUndefined();
+  });
+
+  test('never forwards for the mcp kind, even naming its own target', () => {
+    expect(
+      senderProofFor(config, { name: 'mcp', kind: 'mcp' }, 'cmwmcp:tok'),
+    ).toBeUndefined();
+  });
+
+  test('drops a bot with no doorbell target, and no doorbell at all', () => {
+    expect(
+      senderProofFor(config, { name: 'carol', kind: 'bot' }, 'cmwcarol:tok'),
+    ).toBeUndefined();
+    expect(
+      senderProofFor(null, { name: 'alice', kind: 'bot' }, 'cmwalice:tok'),
+    ).toBeUndefined();
+  });
+
+  test('drops a malformed header even when its bot id matches', () => {
+    expect(
+      senderProofFor(config, { name: 'alice', kind: 'bot' }, 'cmwalice'),
+    ).toBeUndefined();
   });
 });
 

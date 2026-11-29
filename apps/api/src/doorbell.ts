@@ -4,6 +4,7 @@ import type {
   WakeDeliveryReason,
   WakeReport,
 } from '@wake/shared';
+import type { AuthenticatedAgent } from './auth.js';
 import { ConfigError } from './options.js';
 import { slidingWindow, type RateLimit } from './rate-limit.js';
 import { NAME_PATTERN } from './recipients.js';
@@ -213,19 +214,57 @@ export function parseDoorbell(env: NodeJS.ProcessEnv): DoorbellConfig | null {
 
 export type DoorbellEvent = 'message' | 'request' | 'reply';
 
-// The kind of the caller that sent the message (AuthenticatedAgent.kind). Only a
-// bot is labelled `bot:<name>`; the public MCP identity is not a bot, and
-// labelling it one is a claim Rakazo refuses when it requires a proven sender.
-export type DoorbellSenderKind = 'bot' | 'mcp';
+// The shape Rakazo's parser accepts (parseWakeSenderHeader in its
+// webhooks/wake-sender-token.ts): split on the FIRST ':', a 1..64 character bot
+// id before it, and a non-empty token after it. The token may itself contain
+// ':', so only the first colon splits. Stricter than Rakazo on one point: no
+// whitespace or control character anywhere, which no minted token contains.
+const SENDER_BOT_ID_MAX = 64;
+const SENDER_FORBIDDEN = /[\s\p{Cc}]/u;
 
-// The inbound `x-wake-sender` header, trimmed; undefined when absent or blank.
-// It is forwarded as the caller sent it: Rakazo decides whether it is valid.
+// The inbound `x-wake-sender` header, trimmed, when it has the shape above;
+// undefined otherwise. The token is not verified here: Rakazo does that.
 export function senderHeaderOf(value: unknown): string | undefined {
   if (typeof value !== 'string') {
     return undefined;
   }
   const trimmed = value.trim();
-  return trimmed === '' ? undefined : trimmed;
+  const colon = trimmed.indexOf(':');
+  if (
+    colon < 1 ||
+    colon > SENDER_BOT_ID_MAX ||
+    colon >= trimmed.length - 1 ||
+    SENDER_FORBIDDEN.test(trimmed)
+  ) {
+    return undefined;
+  }
+  return trimmed;
+}
+
+// The sender proof this API may forward for a caller, or undefined. It is
+// forwarded only when the caller is a bot and the botId the header names is the
+// botId this API rings for that same caller (its doorbell target). Any other
+// case is dropped silently: no request header is sent, Rakazo refuses the
+// unproven claim, and the delivery report carries that refusal. Used by every
+// route that sends a message, so the rule lives in one place.
+export function senderProofFor(
+  config: DoorbellConfig | null,
+  caller: Pick<AuthenticatedAgent, 'name' | 'kind'>,
+  value: unknown,
+): string | undefined {
+  if (config === null || caller.kind !== 'bot') {
+    return undefined;
+  }
+  const header = senderHeaderOf(value);
+  if (header === undefined) {
+    return undefined;
+  }
+  const target = config.targets.get(caller.name.toLowerCase());
+  if (target === undefined) {
+    return undefined;
+  }
+  const botId = header.slice(0, header.indexOf(':'));
+  return botId === target.botId ? header : undefined;
 }
 
 // Field names follow bin/wake so a recipient's routine keeps working when the
@@ -282,7 +321,7 @@ function detailFor(input: {
 export function doorbellPayload(input: {
   messageId: string;
   from: string;
-  fromKind: DoorbellSenderKind;
+  fromKind: AuthenticatedAgent['kind'];
   to: string;
   body: string;
   event: DoorbellEvent;
@@ -530,8 +569,8 @@ export type NotifyMessage = {
   messageId: string;
   from: string;
   // The caller's kind (caller(request).kind): decides `bot:` vs `agent:`.
-  fromKind: DoorbellSenderKind;
-  // Raw x-wake-sender from the caller, if it sent one (see senderHeaderOf).
+  fromKind: AuthenticatedAgent['kind'];
+  // The sender proof to forward, from senderProofFor(); undefined when none.
   senderHeader?: string | undefined;
   body: string;
   event: DoorbellEvent;

@@ -133,8 +133,22 @@ sender is proven by its own token, and the API only passes that proof along:
 X-Wake-Sender: <botId>:<token>
 ```
 
-On every ring the API forwards the caller's inbound `x-wake-sender` header,
-trimmed, and sends nothing else new. It does not verify the token; Rakazo does.
+The API forwards the caller's inbound `x-wake-sender` header on a ring only
+when all of these hold, and drops it otherwise:
+
+- the caller is a bot (`kind: bot`); the MCP identity never forwards a proof;
+- the value, trimmed, splits on its **first** `:` into a bot id of 1 to 64
+  characters and a non-empty token, with no whitespace or control character
+  anywhere (Rakazo's own rule, `parseWakeSenderHeader`, also splits on the first
+  colon, so a token may contain `:`);
+- the bot id it names is the bot id this API rings for that same caller (its
+  `WAKE_DOORBELL_BOTS` target, matched by agent name case-insensitively). A proof
+  naming another bot is not forwarded, even if that bot's token is real.
+
+A dropped proof is not an error: no header is sent, the message is stored, and
+Rakazo refuses the claim as below. The API does not verify the token; Rakazo
+does. The header is redacted from request logs, so a token never appears in the
+incoming-request line.
 With `WAKE_SENDER_REQUIRED=1`, Rakazo refuses a payload that claims a bot
 (`source` starting with `bot:`, or a `fromBotId`) without a proven
 `X-Wake-Sender` before any delivery. The refusal is

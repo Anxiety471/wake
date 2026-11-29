@@ -18,7 +18,7 @@ import {
 import { caller } from './auth.js';
 import {
   notifyMessage,
-  senderHeaderOf,
+  senderProofFor,
   wakeDeliveryReasonSchema,
   wakeReportSchema,
   type DoorbellConfig,
@@ -63,10 +63,12 @@ const REDACT_PATHS = [
   'req.headers["x-registration-secret"]',
   'req.headers["x-dashboard-secret"]',
   'req.headers["x-wake-reply-token"]',
+  'req.headers["x-wake-sender"]',
   'headers.authorization',
   'headers["x-registration-secret"]',
   'headers["x-dashboard-secret"]',
   'headers["x-wake-reply-token"]',
+  'headers["x-wake-sender"]',
 ];
 
 const CONNECTION_ERRORS = new Set([
@@ -182,7 +184,8 @@ function headersForLog(headers: IncomingHttpHeaders): Record<string, unknown> {
       name === 'authorization' ||
       name === 'x-registration-secret' ||
       name === 'x-dashboard-secret' ||
-      name === 'x-wake-reply-token'
+      name === 'x-wake-reply-token' ||
+      name === 'x-wake-sender'
         ? '[Redacted]'
         : value;
   }
@@ -797,7 +800,11 @@ export function buildApp(databaseUrl: string, options?: BuildAppOptions) {
               messageId: row.id,
               from: sender.name,
               fromKind: sender.kind,
-              senderHeader: senderHeaderOf(request.headers['x-wake-sender']),
+              senderHeader: senderProofFor(
+                doorbell,
+                sender,
+                request.headers['x-wake-sender'],
+              ),
               body,
               event: 'message',
               threadId: null,
