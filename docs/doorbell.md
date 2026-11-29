@@ -149,9 +149,9 @@ A dropped proof is not an error: no header is sent, the message is stored, and
 Rakazo refuses the claim as below. A dropped proof is logged at info as
 `sender proof dropped`, with its reason (`kind`, `shape`, `no_target` or
 `mismatch`), the caller's name (`caller`) and its kind (`callerKind`); the header
-value, and any part of it, is never logged. The API does not verify the token; Rakazo does. The header is
-redacted from request logs, so a token never appears in the incoming-request
-line.
+value, and any part of it, is never logged. The API does not verify the token;
+Rakazo does. The header is redacted from request logs, so a token never appears
+in the incoming-request line.
 
 With `WAKE_SENDER_REQUIRED=1`, Rakazo refuses a payload that claims a bot
 (`source` starting with `bot:`, or a `fromBotId`) without a proven

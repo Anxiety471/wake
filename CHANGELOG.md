@@ -325,11 +325,11 @@ The version lives in `bin/wake_config.py` (`VERSION`) and is sent as `User-Agent
   the bot id it names must be the one this API rings for that caller, and the MCP identity never
   forwards one. Anything else is dropped without a new status code, and Rakazo's refusal shows in the
   delivery report. A proof that is sent and dropped is logged at info as `sender proof dropped`,
-  with its reason (`kind`, `shape`, `no_target` or `mismatch`), the caller's name and its kind; the
-  header, and no part of it, is ever logged. The API does not verify the token, and it is redacted
-  from request logs. A bot caller that sends no proof, such as the reply path `bin/wake` uses today,
-  still stores its message, but Rakazo refuses that ring until the CLI sends the header. This PR
-  does not change the host: wake-api must be redeployed before the fix reaches production.
+  with its reason (`kind`, `shape`, `no_target` or `mismatch`), the caller's name and its kind;
+  neither the header nor any part of it is ever logged. The API does not verify the token, and it is
+  redacted from request logs. A bot caller that sends no proof, such as the reply path `bin/wake`
+  uses today, still stores its message, but Rakazo refuses that ring until the CLI sends the header.
+  This PR does not change the host: wake-api must be redeployed before the fix reaches production.
 
 - **A wake that was sent leaves a line saying so, and one that was refused says that too (#521).** `audit()` was called only for an ask, a reply and a silent queue, so the plain `wake <bot> "...` path wrote nothing at all: a missing line could not tell a delivered wake from one that never ran, and the same silence covered `--list --ping`, `--all` and both picker forms. `send()` now takes `audit_cmd` and records both branches, the delivered one with the API's `messageId` and `seq`, and the five plain call sites ask for it. `ask()` records through the same call, so a refused ask writes `ask-refused` instead of exiting before its line, which the log's own docstring already promised.
 
