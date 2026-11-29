@@ -315,6 +315,13 @@ The version lives in `bin/wake_config.py` (`VERSION`) and is sent as `User-Agent
 
 ### Fixed
 
+- **A dry-run ask claims a bot identity the same way a silent wake does (#499).** `--no-send`
+  prints what it would send and posts nothing, but it still appends the thread to the shared store,
+  where the record's `from` is the sender label and nothing checked it. On a host with
+  `WAKE_SENDER_REQUIRED=1` a `--source bot:...` dry run is now refused like a silent one - exit 1,
+  nothing appended, `ask-refused` in the audit log - while a human, skill or harness label still
+  records as before.
+
 - **`mcp-verify.py` cannot turn an env file into a bearer token.** Pointed at
   `/home/hitori/.config/wake/mcp.env` instead of the bare `/etc/wake/mcp-token`, it took the whole
   two-line file as the token, and `http.client` quoted the header back in its `ValueError`, printing the

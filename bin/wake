@@ -973,6 +973,14 @@ def ask(b, text, wait, level, source, force, no_send=False, silent=False):
         # recipient's next turn instead of starting one (#242).
         queue_silent(b, text, source, kind="ask")
         return 0
+    if no_send:
+        # --no-send records the thread and posts nothing, so it writes the shared store exactly as a
+        # silent ask does: on a host that requires a proven sender, a bot identity cannot be
+        # recorded that way either (#499).
+        refusal = silent_sender_refusal(source)
+        if refusal:
+            audit("ask-refused", source, text, "", b["alias"], 1)
+            sys.exit(refusal)
     tone = tone_for(source)
     tid = tid_new()
     thread_append(

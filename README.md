@@ -186,6 +186,10 @@ wake --ask engineer "why does CI fail on main?" --wait 180 # headless: block unt
 wake --ask engineer "..." --no-send                        # record the thread only (dry run)
 ```
 
+A `--no-send` run still appends the thread to the shared store, so on a host with
+`WAKE_SENDER_REQUIRED=1` a `bot:` label is refused there exactly as it is for `--silent`: that
+record could not prove who wrote it. Human, skill and harness labels are unaffected.
+
 The tone follows the sender: a bot or skill wake carries `silent: true` in the payload plus one bracketed
 sentence at the end of `detail` asking the receiver to post no chat output and answer in the thread store,
 while a wake typed at a shell on the host (`human:<you>`) carries `silent: false`, because the answer
