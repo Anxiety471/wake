@@ -1703,6 +1703,7 @@ class DirectoryTests(WakeTestCase):
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(r.stdout.strip(), "wake " + wake_config.VERSION)
 
+
 class RecipientPickTests(WakeTestCase):
     """A recipient is an exact alias, id or full name, or a pick the roles make unambiguous.
     Substrings and ties never pick: the caller gets the roster or the candidates and chooses."""
@@ -1762,7 +1763,6 @@ class RecipientPickTests(WakeTestCase):
         self.assertEqual(r.returncode, 0, r.stderr)
         rows = [line.split("\t")[0] for line in r.stdout.splitlines()]
         self.assertEqual(rows, ["code", "ui"])
-
 
     def guest(self, env=None):
         """A guest shell: WAKE_HOSTOPS points at a stub that records every command it is given."""
