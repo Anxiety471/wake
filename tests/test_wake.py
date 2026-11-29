@@ -1417,6 +1417,65 @@ class ReplyGuardTests(WakeTestCase):
         self.assertNotIn("PWNED", json.dumps(rows))  # never carries key material, only the text it was given
 
 
+class SendAuditTests(WakeTestCase):
+    """A plain send has to leave one line that proves it, the same way an ask does (#521).
+
+    Absence of a line could not tell "this wake went out" from "it never ran": the success branch
+    returned the API body to the caller and nothing wrote it down, and a refusal exited before
+    anything did either.
+    """
+
+    def test_a_plain_send_writes_one_line_with_the_api_receipt(self):
+        self.put_key("bot-engineer-0002")
+        self.hook.body["bot-engineer-0002"] = {"ok": True, "messageId": "cm-receipt", "seq": 4242}
+        r = self.wake("engineer", "one line")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        [row] = self.audit()
+        self.assertEqual((row["cmd"], row["bot"], row["rc"]), ("send", "engineer", 0))
+        self.assertEqual((row["messageId"], row["seq"]), ("cm-receipt", 4242))
+        self.assertEqual(row["text"], "one line")
+
+    def test_a_refused_plain_send_writes_a_refused_line(self):
+        self.put_key("bot-engineer-0002")
+        self.hook.status["bot-engineer-0002"] = 401
+        self.hook.body["bot-engineer-0002"] = {"error": "sender_unverified"}
+        r = self.wake("engineer", "refused")
+        self.assertEqual(r.returncode, 1, r.stdout)
+        [row] = self.audit()
+        self.assertEqual((row["cmd"], row["rc"]), ("send-refused", 401))
+        self.assertNotIn("messageId", row)
+
+    def test_a_body_without_a_receipt_still_writes_the_line(self):
+        """The API that answers without messageId/seq must not lose the record of the send."""
+        self.put_key("bot-engineer-0002")
+        r = self.wake("engineer", "no receipt")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        [row] = self.audit()
+        self.assertEqual(row["cmd"], "send")
+        self.assertNotIn("messageId", row)
+
+    def test_a_refused_ask_leaves_a_trace(self):
+        """ask() audited after send(), and send() exits on a refusal, so a refused ask wrote nothing."""
+        self.put_key("bot-engineer-0002")
+        self.hook.status["bot-engineer-0002"] = 401
+        r = self.wake("--ask", "engineer", "refused question")
+        self.assertEqual(r.returncode, 1)
+        [row] = self.audit()
+        self.assertEqual((row["cmd"], row["rc"]), ("ask-refused", 401))
+        self.assertEqual(row["text"], "refused question")
+
+    def test_an_ask_still_writes_one_line(self):
+        """send() is shared with ask(): the ask row must not be written twice."""
+        self.put_key("bot-engineer-0002")
+        self.wake("--ask", "engineer", "one question")
+        self.assertEqual([r["cmd"] for r in self.audit()], ["ask"])
+
+    def test_a_silent_queue_is_unchanged(self):
+        self.put_key("bot-engineer-0002")
+        self.wake("engineer", "quiet", "--silent")
+        self.assertEqual([r["cmd"] for r in self.audit()], ["silent"])
+
+
 class ApiThreadReplyTests(WakeTestCase):
     """An id the API minted is not in the shared folder, so --reply answers it on the API (issue #96)."""
 
