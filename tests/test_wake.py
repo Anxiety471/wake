@@ -1561,6 +1561,72 @@ class SilentDeliveryTests(WakeTestCase):
         self.assertEqual((head["from"], head["to"], head["kind"]), ("human:tester", "engineer", "note"))
         self.assertIs(head["silent"], True)
 
+    def test_a_silent_bot_wake_is_refused_where_a_sender_must_be_proven(self):
+        """A silent wake writes the shared store with no edge in the path, so the record cannot be
+        proof of the bot it claims. Where the fleet requires a proven sender, that record is
+        refused and nothing is written (#499)."""
+        r = self.wake(
+            "engineer",
+            "silent-bypass-probe",
+            "--silent",
+            "--force",
+            env={"WAKE_SOURCE": "bot:coordinator", "WAKE_SENDER_REQUIRED": "1", "WAKE_SENDER_TOKEN": ""},
+        )
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("WAKE_SENDER_REQUIRED=1", r.stderr)
+        self.assertNotIn("queued silently", r.stdout)
+        threads = os.path.join(self.state, "threads")
+        self.assertEqual(os.listdir(threads) if os.path.isdir(threads) else [], [])
+        audit = os.path.join(self.rate, f"wake-audit-{os.getuid()}.log")
+        with open(audit) as f:
+            [line] = [json.loads(x) for x in f]
+        self.assertEqual((line["cmd"], line["rc"], line["bot"]), ("silent-refused", 1, "engineer"))
+
+    def test_a_silent_bot_ask_is_refused_the_same_way(self):
+        r = self.wake(
+            "--ask",
+            "engineer",
+            "q",
+            "--silent",
+            env={"WAKE_SOURCE": "bot:coordinator", "WAKE_SENDER_REQUIRED": "1", "WAKE_SENDER_TOKEN": ""},
+        )
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("WAKE_SENDER_REQUIRED=1", r.stderr)
+        self.assertFalse(os.path.isdir(os.path.join(self.state, "threads")))
+
+    def test_a_silent_reply_records_the_answer_but_does_not_queue_a_bot_notification(self):
+        """A reply's notification is stored, not POSTed, so on a host that requires a proven sender
+        the answer still lands in the thread and the asker is left to read it (#499)."""
+        self.put_key("bot-engineer-0002")
+        r = self.wake("--ask", "engineer", "is CI green?", "--silent", env={"WAKE_SOURCE": "bot:coordinator"})
+        tid = re.search(r"thread (\S+)", r.stdout).group(1)
+        r = self.wake(
+            "--reply",
+            tid,
+            "yes",
+            env={"WAKE_SOURCE": "bot:engineer", "WAKE_SENDER_REQUIRED": "1"},
+        )
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("no ring", r.stdout)
+        self.assertEqual(self.thread(tid)[1]["text"], "yes")
+        for name in os.listdir(os.path.join(self.state, "threads")):
+            if name == tid + ".jsonl":
+                continue
+            with open(os.path.join(self.state, "threads", name)) as f:
+                self.assertNotIn("yes", f.read(), "a bot notification was queued silently")
+
+    def test_a_human_silent_note_still_queues_where_a_sender_must_be_proven(self):
+        """The rule is about a bot identity: a human or agent label names no bot, and the store has
+        always trusted the local uid for those."""
+        r = self.wake("engineer", "note", "--silent", env={"WAKE_SENDER_REQUIRED": "1"})
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("queued silently", r.stdout)
+
+    def test_a_bot_silent_wake_still_queues_where_no_sender_is_required(self):
+        r = self.wake("engineer", "note", "--silent", env={"WAKE_SOURCE": "bot:coordinator"})
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("queued silently", r.stdout)
+
     def test_silent_send_needs_no_webhook_key(self):
         """The doorbell path needs a key; silence must not, or the mode is unusable on a bot whose
         key was never minted."""

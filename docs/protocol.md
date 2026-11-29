@@ -48,6 +48,10 @@ in `detail`. The receiving side renders `message` as the chat text and `detail` 
 
 Responses: any 2xx is success and the first 200 bytes of the body are printed. `401` has three causes and the CLI's hint names the one the wake carried: a refused sender token (the wake sent `X-Wake-Sender`, so rotating the key will not help), a wake that carried no token while the gate is on, or a refused webhook key (rotate). A body of `sender_unverified` means the API requires a sender token and the wake carried none. `404` → the bot has no enabled webhook routine.
 
+### A wake that starts no run
+
+`--silent` and `--ask --silent` write the thread directly instead of POSTing, so no edge sees them and no sender token can be checked: the store trusts the uid that wrote the line. A host that requires a proven sender says so with `WAKE_SENDER_REQUIRED=1` in the CLI’s settings, and then a silent record whose sender claims a bot (a `bot:` label, or the alias of a registry bot) is refused with exit 1 and nothing written. `human:`, `skill:` and `harness:` labels name no bot and still queue, because that trust is what the store has always meant for a local shell.
+
 ## Registry: `bots.tsv`
 
 Tab-separated, 4 or 5 columns, other lines ignored:

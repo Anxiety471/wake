@@ -41,6 +41,10 @@ DEFAULTS = {
     # An empty value reads as auto, which is the default: the sender decides.
     # --silent is a different flag: it starts no run at all, so this one never applies.
     "WAKE_SILENT": "auto",
+    # Set to 1 on a host where the fleet requires a proven sender (the same value the API reads).
+    # A wake that starts no run writes the shared thread store directly, with no edge to resolve a
+    # sender token, so this is what tells the CLI that such a record may not claim a bot (#499).
+    "WAKE_SENDER_REQUIRED": "",
 }
 
 

@@ -1198,6 +1198,14 @@ The version lives in `bin/wake_config.py` (`VERSION`) and is sent as `User-Agent
   refused sender identity points at `WAKE_SENDER_TOKEN`, a `sender_unverified` body points at the
   missing token, and only a plain `401` still means the key.
 
+- **A silent wake cannot claim a bot on a host that requires a proven sender (#499).** `--silent`
+  writes the shared thread store instead of POSTing, so no edge resolves `X-Wake-Sender` and the
+  record says "from bot:x" on nothing but the uid that wrote it. On 2026-11-29 the live fleet turned
+  `WAKE_SENDER_REQUIRED=1` on and a token-stripped silent wake still exited 0 and wrote a record. The CLI
+  now reads `WAKE_SENDER_REQUIRED` itself: on such a host a silent record whose sender claims a bot exits 1,
+  writes nothing, and logs `silent-refused` to the audit log. Human, skill and harness labels name no bot
+  and queue as before, so a local shell keeps the behaviour it had.
+
 
 ## [0.2.0] - 2026-11-15
 

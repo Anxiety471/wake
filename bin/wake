@@ -909,6 +909,28 @@ def send(b, source, event, level, detail, ref, force=False, quiet=False, silent=
         sys.exit(f"cannot reach {BASE}: {e.reason}")
 
 
+def silent_sender_refusal(source):
+    """Why this host must not write a silent record for this sender, or None.
+
+    A silent wake appends to the shared thread store instead of POSTing, so no edge resolves
+    X-Wake-Sender and no token can be checked: the store trusts the uid that wrote the line. On a
+    host where the fleet requires a proven sender that trust is not the policy, and a record that
+    looks like a bot's would be an identity nothing verified (#499). Human, skill and harness
+    labels claim no bot, so they are unaffected.
+    """
+    if str(CFG.get("WAKE_SENDER_REQUIRED") or "").strip().lower() not in ("1", "true", "yes", "on"):
+        return None
+    named = os.path.exists(REGISTRY) and any("bot:" + x["alias"] == source for x in load())
+    if not named and not (source or "").lower().startswith("bot:"):
+        return None
+    return (
+        f"{source} would queue silently as a bot identity, and a silent wake writes the shared thread"
+        f" store directly: nothing resolves its sender token, so the record cannot be proof of who"
+        f" wrote it. WAKE_SENDER_REQUIRED=1 is set for this host. Send it as a wake (the HTTP path"
+        f" checks the token), or clear WAKE_SENDER_REQUIRED where trust in the local uid is the rule."
+    )
+
+
 def queue_silent(b, text, source, kind="note", what="message"):
     """Record a message for a bot and ring nothing, so no run starts and no chat line can appear.
 
@@ -918,6 +940,10 @@ def queue_silent(b, text, source, kind="note", what="message"):
     no run. The record still lands in the shared store and the recipient finds it with
     `wake --pending`; the cost is latency, paid in exchange for a guarantee.
     """
+    refusal = silent_sender_refusal(source)
+    if refusal:
+        audit("silent-refused", source, text, "", b["alias"], 1)
+        sys.exit(refusal)
     tid = tid_new()
     thread_append(
         tid,
@@ -1279,6 +1305,11 @@ def reply(tid, text, source, notify, force, silent=False, notify_explicit=False,
     # which is the whole cost --silent was chosen to avoid (#242).
     if head.get("silent") is True and not notify_explicit:
         silent = True
+    if silent and silent_sender_refusal(source):
+        # The notification would be a stored record claiming this bot wrote it, and on a host that
+        # requires a proven sender that record cannot be proof. The reply is still recorded; it
+        # simply does not ring or queue, which is what --no-ring already offers (#499).
+        silent, no_ring = False, True
     mine_inbox = os.environ.get("WAKE_INBOX", "")
     is_target = bool(reply_to) and source == reply_to
     # A label is not proof: --source is free text, so any bot can claim human:joshua. The owner's own
