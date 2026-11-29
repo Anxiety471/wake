@@ -896,7 +896,7 @@ def send(b, source, event, level, detail, ref, force=False, quiet=False, silent=
         # The chip is display text and the receiver falls back to `detail`; a lost wake is worse.
         payload.pop("message", None)
     idem = hashlib.sha256(f"{b['id']}|{source}|{event}|{detail}|{int(time.time() // 600)}".encode()).hexdigest()[:32]
-    sender_header = sender["id"] + ":" + sender_token if sender and sender_token else ""
+    sender_header = (sender_proof(sender["id"], sender_token) or "") if sender and sender_token else ""
     req = urllib.request.Request(
         f"{BASE}/{b['id']}/webhook",
         data=json.dumps(payload).encode(),
@@ -910,7 +910,7 @@ def send(b, source, event, level, detail, ref, force=False, quiet=False, silent=
         },
     )
     try:
-        with urllib.request.urlopen(req, timeout=20) as r:
+        with NO_REDIRECT.open(req, timeout=20) as r:
             body = r.read().decode()
             if not quiet:
                 print(f"woke {b['name']}: {r.status} {body[:200]}")
@@ -924,6 +924,8 @@ def send(b, source, event, level, detail, ref, force=False, quiet=False, silent=
         hint = {
             404: " (no enabled webhook routine on that bot; ask an admin to enable one)",
         }.get(e.code, "")
+        if 300 <= e.code < 400:
+            hint = " (the wake API answered a redirect, which is not an answer: check WAKE_API)"
         if e.code == 401:
             # The API answers a refused webhook key and a refused sender token the same way, so the
             # hint must name the credential this wake actually carried. Rotating the key cannot fix
@@ -1094,6 +1096,45 @@ def api_thread_refusal(tid):
     )
 
 
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    """Answer a 3xx with an HTTPError instead of following it: urllib would re-send the bearer and
+    the sender proof to wherever the redirect names."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+NO_REDIRECT = urllib.request.build_opener(NoRedirect)
+
+
+def sender_proof(bot_id, token):
+    """The X-Wake-Sender value for <botId>:<token>, or None when Rakazo would not read it as a proof
+    (parseWakeSenderHeader): it splits on the first colon into a bot id of 1 to 64 characters and a
+    non-empty token, with no whitespace or control character anywhere. The caller trims both parts,
+    so a token with an inner line break fails here and never reaches a header."""
+    value = bot_id + ":" + token
+    head, sep, tail = value.partition(":")
+    if not (sep and head == bot_id and 1 <= len(head) <= 64 and tail):
+        return None
+    if any(c.isspace() or ord(c) < 32 or ord(c) == 127 for c in value):
+        return None
+    return value
+
+
+def undelivered_rings(answer):
+    """The recipients a stored reply did not ring: the rows of wake.deliveries with delivered false.
+    The message is stored either way, so these are reported, never an error (docs/doorbell.md)."""
+    wake = answer.get("wake") if isinstance(answer, dict) else None
+    rows = wake.get("deliveries") if isinstance(wake, dict) else None
+    if not isinstance(rows, list):
+        return []
+    return [
+        {"agent": str(d.get("agent") or "?"), "reason": str(d.get("reason") or "unknown")}
+        for d in rows
+        if isinstance(d, dict) and d.get("delivered") is False
+    ]
+
+
 def api_reply(tid, text):
     """Answer an API thread on the API. (None, None) when this CLI holds no credential for it,
     so the caller can name what is missing instead of guessing.
@@ -1120,6 +1161,23 @@ def api_reply(tid, text):
         headers["Authorization"] = "Bearer " + token
     elif reply_token:
         headers["X-Wake-Reply-Token"] = reply_token
+    # The reply route rings the asker through the API, and the API forwards a sender
+    # proof to the edge only when the caller is a bot and names itself. A bot that
+    # answers with no proof is refused 401 sender_unverified at that ring even though
+    # its message is stored (TASK-582). Both parts come from the platform: the bot id
+    # this run is, and the token minted for it.
+    sender_id = (CFG.get("WAKE_SENDER_BOT_ID") or "").strip()
+    sender_token = (CFG.get("WAKE_SENDER_TOKEN") or "").strip()
+    if sender_id or sender_token:
+        proof = sender_proof(sender_id, sender_token)
+        if proof:
+            headers["X-Wake-Sender"] = proof
+        else:
+            # The value itself is never printed: a token must not reach a log through a warning.
+            print(
+                "WAKE_SENDER_BOT_ID/WAKE_SENDER_TOKEN did not form a valid X-Wake-Sender value, so the reply carries no proof",
+                file=sys.stderr,
+            )
     req = urllib.request.Request(
         f"{base}/threads/{urllib.parse.quote(tid)}/reply",
         data=json.dumps({"body": text}).encode(),
@@ -1127,9 +1185,17 @@ def api_reply(tid, text):
         headers=headers,
     )
     try:
-        with urllib.request.urlopen(req, timeout=20) as r:
-            return r.status, json.loads(r.read().decode() or "{}")
+        r = NO_REDIRECT.open(req, timeout=20)
+    except ValueError:
+        # http.client refuses a header value with a line break, and its message repeats the value:
+        # the exception text is never printed, only the settings that can carry a credential.
+        sys.exit(
+            f"cannot answer {tid}: a credential setting holds a character a request header cannot carry, "
+            "so nothing was sent (check WAKE_AGENT_TOKEN, WAKE_REPLY_TOKEN, WAKE_SENDER_BOT_ID and WAKE_SENDER_TOKEN)"
+        )
     except urllib.error.HTTPError as e:
+        if 300 <= e.code < 400:
+            sys.exit("the wake API answered a redirect, which is not an answer: check WAKE_API")
         raw = e.read().decode()
         try:
             message = json.loads(raw).get("error") or raw
@@ -1138,6 +1204,8 @@ def api_reply(tid, text):
         return e.code, message[:300]
     except urllib.error.URLError as e:
         sys.exit(f"cannot reach the wake API at {base} to answer {tid}: {e.reason}")
+    with r:
+        return r.status, json.loads(r.read().decode() or "{}")
 
 
 def api_read_credential():
@@ -1305,8 +1373,13 @@ def reply(tid, text, source, notify, force, silent=False, notify_explicit=False,
             if status is not None:
                 if status == 201:
                     seq = answer.get("seq", "?") if isinstance(answer, dict) else "?"
-                    audit("reply", source, text, tid, "api", 0)
+                    unrung = undelivered_rings(answer)
+                    audit("reply", source, text, tid, "api", 0, {"undelivered": unrung} if unrung else None)
                     print(f"replied on thread {tid} through the wake API (seq {seq}): {text}")
+                    for d in unrung:
+                        print(
+                            f"note: the API stored the reply but did not wake {d['agent']} ({d['reason']}): no run started"
+                        )
                     if chatty:
                         print(
                             "  --chatty: the API reply is loud already (its payload carries no silent "

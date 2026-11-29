@@ -315,6 +315,17 @@ The version lives in `bin/wake_config.py` (`VERSION`) and is sent as `User-Agent
 
 ### Fixed
 
+- **A bot's API reply carries its sender proof, so the ring is delivered (#582).** `bin/wake
+  --reply` on a thread the API opened posts to `POST /threads/:id/reply` with its agent token or
+  the thread's reply token and nothing else. The API forwards a sender proof to the edge only for
+  a bot caller that names itself, and Rakazo refuses an unproven bot claim once
+  `WAKE_SENDER_REQUIRED=1`, so every bot-originated answer was refused 401 `sender_unverified` at
+  the ring while the message itself was stored. `api_reply()` now also sends
+  `X-Wake-Sender: <botId>:<token>` when the platform exported both `WAKE_SENDER_BOT_ID` and
+  `WAKE_SENDER_TOKEN` into the run. Neither setting, no header, and the wake is refused exactly
+  as before; the reply token never stands in for a proof. The host still needs the wake-api
+  build that forwards the header (TASK-575) before this changes a delivery.
+
 - **The API labels a wake by the caller's kind and forwards the sender proof (TASK-575).** Every
   doorbell payload said `source: bot:<from>`, including for the public `mcp` identity, which is not
   a bot. Rakazo refuses a payload that claims a bot without a proven sender once
