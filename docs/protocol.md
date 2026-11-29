@@ -46,7 +46,7 @@ sentence: `--ask` appends `[thread <id>] reply: wake --reply <id> "YOUR ANSWER"`
 `--reply` prefixes `reply on thread <id>: `, so those events carry the routing hint in `message` as well as
 in `detail`. The receiving side renders `message` as the chat text and `detail` as the full record.
 
-Responses: any 2xx is success and the first 200 bytes of the body are printed. `401` → key rejected (rotate). `404` → the bot has no enabled webhook routine.
+Responses: any 2xx is success and the first 200 bytes of the body are printed. `401` has three causes and the CLI's hint names the one the wake carried: a refused sender token (the wake sent `X-Wake-Sender`, so rotating the key will not help), a wake that carried no token while the gate is on, or a refused webhook key (rotate). A body of `sender_unverified` means the API requires a sender token and the wake carried none. `404` → the bot has no enabled webhook routine.
 
 ## Registry: `bots.tsv`
 
