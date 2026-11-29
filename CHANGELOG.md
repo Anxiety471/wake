@@ -317,6 +317,13 @@ The version lives in `bin/wake_config.py` (`VERSION`) and is sent as `User-Agent
 
 - **A wake that was sent leaves a line saying so, and one that was refused says that too (#521).** `audit()` was called only for an ask, a reply and a silent queue, so the plain `wake <bot> "...` path wrote nothing at all: a missing line could not tell a delivered wake from one that never ran, and the same silence covered `--list --ping`, `--all` and both picker forms. `send()` now takes `audit_cmd` and records both branches, the delivered one with the API's `messageId` and `seq`, and the five plain call sites ask for it. `ask()` records through the same call, so a refused ask writes `ask-refused` instead of exiting before its line, which the log's own docstring already promised.
 
+- **A dry-run ask claims a bot identity the same way a silent wake does (#499).** `--no-send`
+  prints what it would send and posts nothing, but it still appends the thread to the shared store,
+  where the record's `from` is the sender label and nothing checked it. On a host with
+  `WAKE_SENDER_REQUIRED=1` a `--source bot:...` dry run is now refused like a silent one - exit 1,
+  nothing appended, `ask-refused` in the audit log - while a human, skill or harness label still
+  records as before.
+
 - **`mcp-verify.py` cannot turn an env file into a bearer token.** Pointed at
   `/home/hitori/.config/wake/mcp.env` instead of the bare `/etc/wake/mcp-token`, it took the whole
   two-line file as the token, and `http.client` quoted the header back in its `ValueError`, printing the

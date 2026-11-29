@@ -1653,6 +1653,31 @@ class SilentDeliveryTests(WakeTestCase):
         self.assertIn("WAKE_SENDER_REQUIRED=1", r.stderr)
         self.assertFalse(os.path.isdir(os.path.join(self.state, "threads")))
 
+    def test_a_bot_dry_run_ask_is_refused_where_a_sender_must_be_proven(self):
+        """--no-send posts nothing but still writes the shared store, so where the fleet requires a
+        proven sender a bot identity cannot be recorded that way either (#499)."""
+        r = self.wake(
+            "--ask",
+            "engineer",
+            "q",
+            "--no-send",
+            env={"WAKE_SOURCE": "bot:coordinator", "WAKE_SENDER_REQUIRED": "1"},
+        )
+        self.assertEqual(r.returncode, 1, r.stdout)
+        self.assertIn("WAKE_SENDER_REQUIRED=1", r.stderr)
+        self.assertFalse(os.path.isdir(os.path.join(self.state, "threads")))
+        audit = os.path.join(self.rate, f"wake-audit-{os.getuid()}.log")
+        with open(audit) as f:
+            [line] = [json.loads(x) for x in f]
+        self.assertEqual((line["cmd"], line["rc"], line["bot"]), ("ask-refused", 1, "engineer"))
+
+    def test_a_human_dry_run_ask_still_records_where_a_sender_must_be_proven(self):
+        """A human or agent label names no bot, so the dry-run record stays what it always was."""
+        r = self.wake("--ask", "engineer", "dry", "--no-send", env={"WAKE_SENDER_REQUIRED": "1"})
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("[dry-run] would ask engineer", r.stdout)
+        self.assertEqual(self.hook.requests, [])
+
     def test_a_silent_reply_records_the_answer_but_does_not_queue_a_bot_notification(self):
         """A reply's notification is stored, not POSTed, so on a host that requires a proven sender
         the answer still lands in the thread and the asker is left to read it (#499)."""
