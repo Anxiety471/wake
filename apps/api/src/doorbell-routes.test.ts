@@ -952,3 +952,45 @@ test("an MCP caller's proof is never forwarded, even naming its own target", asy
     fromAgent: 'mcp',
   });
 });
+
+test("POST /messages drops a bot's proof that names another bot", async () => {
+  const alice = await register('alice');
+  await register('bob');
+  const sent = await app.inject({
+    method: 'POST',
+    url: '/messages',
+    headers: {
+      ...bearer(alice.token),
+      'x-wake-sender': 'cmwbob:sender-token-0123456789',
+    },
+    payload: { to: 'bob', body: 'borrowed proof, direct' },
+  });
+  expect(sent.statusCode).toBe(201);
+  expect(requests).toHaveLength(1);
+  expect(requests[0]?.headers).not.toHaveProperty('x-wake-sender');
+  expect(JSON.parse(requests[0]?.body ?? '')).toMatchObject({
+    source: 'bot:alice',
+    from: 'alice',
+  });
+});
+
+test("POST /messages drops the MCP caller's proof, even naming its own target", async () => {
+  const token = await mcpIdentity();
+  await register('bob');
+  const sent = await app.inject({
+    method: 'POST',
+    url: '/messages',
+    headers: {
+      ...bearer(token),
+      'x-wake-sender': 'cmwmcp:sender-token-0123456789',
+    },
+    payload: { to: 'bob', body: 'mcp proof, direct' },
+  });
+  expect(sent.statusCode).toBe(201);
+  expect(requests).toHaveLength(1);
+  expect(requests[0]?.headers).not.toHaveProperty('x-wake-sender');
+  expect(JSON.parse(requests[0]?.body ?? '')).toMatchObject({
+    source: 'agent:mcp',
+    fromAgent: 'mcp',
+  });
+});
