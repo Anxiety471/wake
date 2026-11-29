@@ -241,30 +241,50 @@ export function senderHeaderOf(value: unknown): string | undefined {
   return trimmed;
 }
 
+// Why a sent proof was not forwarded. Logged, never the header itself.
+export type SenderProofDrop = 'kind' | 'shape' | 'no_target' | 'mismatch';
+
 // The sender proof this API may forward for a caller, or undefined. It is
 // forwarded only when the caller is a bot and the botId the header names is the
 // botId this API rings for that same caller (its doorbell target). Any other
-// case is dropped silently: no request header is sent, Rakazo refuses the
-// unproven claim, and the delivery report carries that refusal. Used by every
-// route that sends a message, so the rule lives in one place.
+// case is dropped: no request header is sent, Rakazo refuses the unproven
+// claim, and the delivery report carries that refusal. A header that was sent
+// and dropped is logged at info with its reason and the caller's name; the
+// header value, and any part of it, is never logged. No header, or no doorbell,
+// logs nothing. Used by every route that sends a message, so the rule lives in
+// one place.
 export function senderProofFor(
   config: DoorbellConfig | null,
   caller: Pick<AuthenticatedAgent, 'name' | 'kind'>,
   value: unknown,
+  log: Pick<DoorbellLogger, 'info'>,
 ): string | undefined {
-  if (config === null || caller.kind !== 'bot') {
+  if (config === null) {
     return undefined;
+  }
+  if (typeof value !== 'string' || value.trim() === '') {
+    return undefined;
+  }
+  const drop = (reason: SenderProofDrop): undefined => {
+    log.info(
+      { reason, caller: caller.name, callerKind: caller.kind },
+      'sender proof dropped',
+    );
+    return undefined;
+  };
+  if (caller.kind !== 'bot') {
+    return drop('kind');
   }
   const header = senderHeaderOf(value);
   if (header === undefined) {
-    return undefined;
+    return drop('shape');
   }
   const target = config.targets.get(caller.name.toLowerCase());
   if (target === undefined) {
-    return undefined;
+    return drop('no_target');
   }
   const botId = header.slice(0, header.indexOf(':'));
-  return botId === target.botId ? header : undefined;
+  return botId === target.botId ? header : drop('mismatch');
 }
 
 // Field names follow bin/wake so a recipient's routine keeps working when the
@@ -501,8 +521,8 @@ export async function ringDoorbell(
     'idempotency-key': request.idempotencyKey,
     'user-agent': DOORBELL_USER_AGENT,
   };
-  if (request.senderHeader !== undefined && request.senderHeader !== '') {
-    headers['X-Wake-Sender'] = request.senderHeader;
+  if (request.senderHeader) {
+    headers['x-wake-sender'] = request.senderHeader;
   }
   let attempts = 0;
   let last: DoorbellAttempt = {

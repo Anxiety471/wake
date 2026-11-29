@@ -994,3 +994,65 @@ test("POST /messages drops the MCP caller's proof, even naming its own target", 
     fromAgent: 'mcp',
   });
 });
+
+test('a dropped foreign proof is logged by reason, and its value never reaches the log', async () => {
+  const lines: string[] = [];
+  const logged = buildApp(databaseUrl, {
+    doorbell: config,
+    logStream: {
+      write(message) {
+        lines.push(message);
+      },
+    },
+  });
+  // The botId part and the token part are both secret-shaped strings, so the
+  // test looks for the whole value, the token alone, and the botId alone.
+  const proof = 'cmwbob:SENTINEL-FOREIGN-TOKEN-5e1f';
+  try {
+    await logged.ready();
+    await logged.migrationsReady;
+    const registerOn = async (name: string): Promise<RegisteredAgent> => {
+      const response = await logged.inject({
+        method: 'POST',
+        url: '/agents',
+        payload: { name },
+      });
+      expect(response.statusCode).toBe(201);
+      return response.json<RegisteredAgent>();
+    };
+    const alice = await registerOn('alice');
+    await registerOn('bob');
+    const sent = await logged.inject({
+      method: 'POST',
+      url: '/messages',
+      headers: { ...bearer(alice.token), 'x-wake-sender': proof },
+      payload: { to: 'bob', body: 'foreign proof' },
+    });
+    expect(sent.statusCode).toBe(201);
+    expect(requests).toHaveLength(1);
+    expect(requests[0]?.headers).not.toHaveProperty('x-wake-sender');
+
+    const output = lines.join('\n');
+    const drop = lines
+      .filter((line) => line.includes('sender proof dropped'))
+      .map((line) => JSON.parse(line) as Record<string, unknown>);
+    expect(drop).toHaveLength(1);
+    expect(drop[0]).toMatchObject({
+      level: 30,
+      reason: 'mismatch',
+      caller: 'alice',
+      callerKind: 'bot',
+    });
+    expect(output).toContain('incoming request');
+    expect(output).not.toContain(proof);
+    expect(output).not.toContain('SENTINEL-FOREIGN-TOKEN-5e1f');
+    // The drop line names no part of the header. The delivery line that follows
+    // does carry bob's own botId, a target field and not the proof, so the
+    // botId check is limited to the drop line.
+    expect(
+      lines.find((line) => line.includes('sender proof dropped')),
+    ).not.toContain('cmwbob');
+  } finally {
+    await logged.close();
+  }
+});

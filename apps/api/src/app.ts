@@ -804,6 +804,7 @@ export function buildApp(databaseUrl: string, options?: BuildAppOptions) {
                 doorbell,
                 sender,
                 request.headers['x-wake-sender'],
+                request.log,
               ),
               body,
               event: 'message',

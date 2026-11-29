@@ -146,9 +146,13 @@ when all of these hold, and drops it otherwise:
   naming another bot is not forwarded, even if that bot's token is real.
 
 A dropped proof is not an error: no header is sent, the message is stored, and
-Rakazo refuses the claim as below. The API does not verify the token; Rakazo
-does. The header is redacted from request logs, so a token never appears in the
-incoming-request line.
+Rakazo refuses the claim as below. A dropped proof is logged at info as
+`sender proof dropped`, with its reason (`kind`, `shape`, `no_target` or
+`mismatch`) and the caller's name; the header value, and any part of it, is
+never logged. The API does not verify the token; Rakazo does. The header is
+redacted from request logs, so a token never appears in the incoming-request
+line.
+
 With `WAKE_SENDER_REQUIRED=1`, Rakazo refuses a payload that claims a bot
 (`source` starting with `bot:`, or a `fromBotId`) without a proven
 `X-Wake-Sender` before any delivery. The refusal is

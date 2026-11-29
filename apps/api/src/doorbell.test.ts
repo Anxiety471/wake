@@ -392,40 +392,135 @@ describe('senderProofFor', () => {
     WAKE_DOORBELL_URL: 'http://127.0.0.1:9/api/v1/bots',
   });
 
+  function recorder(): {
+    log: DoorbellLogger;
+    lines: Array<Record<string, unknown>>;
+  } {
+    const lines: Array<Record<string, unknown>> = [];
+    return {
+      lines,
+      log: {
+        info: (fields) => {
+          lines.push(fields);
+        },
+        warn: () => undefined,
+      },
+    };
+  }
+
   test('forwards a bot proof naming that bot, matched case-insensitively', () => {
+    const { log, lines } = recorder();
     expect(
-      senderProofFor(config, { name: 'alice', kind: 'bot' }, 'cmwalice:tok'),
+      senderProofFor(
+        config,
+        { name: 'alice', kind: 'bot' },
+        'cmwalice:tok',
+        log,
+      ),
     ).toBe('cmwalice:tok');
     expect(
-      senderProofFor(config, { name: 'Alice', kind: 'bot' }, 'cmwalice:tok'),
+      senderProofFor(
+        config,
+        { name: 'Alice', kind: 'bot' },
+        'cmwalice:tok',
+        log,
+      ),
     ).toBe('cmwalice:tok');
+    expect(lines).toHaveLength(0);
   });
 
   test('drops a proof naming another bot', () => {
+    const { log } = recorder();
     expect(
-      senderProofFor(config, { name: 'alice', kind: 'bot' }, 'cmwmcp:tok'),
+      senderProofFor(config, { name: 'alice', kind: 'bot' }, 'cmwmcp:tok', log),
     ).toBeUndefined();
   });
 
   test('never forwards for the mcp kind, even naming its own target', () => {
+    const { log, lines } = recorder();
     expect(
-      senderProofFor(config, { name: 'mcp', kind: 'mcp' }, 'cmwmcp:tok'),
+      senderProofFor(config, { name: 'mcp', kind: 'mcp' }, 'cmwmcp:tok', log),
     ).toBeUndefined();
+    expect(lines).toEqual([
+      { reason: 'kind', caller: 'mcp', callerKind: 'mcp' },
+    ]);
   });
 
   test('drops a bot with no doorbell target, and no doorbell at all', () => {
+    const { log } = recorder();
     expect(
-      senderProofFor(config, { name: 'carol', kind: 'bot' }, 'cmwcarol:tok'),
+      senderProofFor(
+        config,
+        { name: 'carol', kind: 'bot' },
+        'cmwcarol:tok',
+        log,
+      ),
     ).toBeUndefined();
     expect(
-      senderProofFor(null, { name: 'alice', kind: 'bot' }, 'cmwalice:tok'),
+      senderProofFor(null, { name: 'alice', kind: 'bot' }, 'cmwalice:tok', log),
     ).toBeUndefined();
   });
 
   test('drops a malformed header even when its bot id matches', () => {
+    const { log, lines } = recorder();
     expect(
-      senderProofFor(config, { name: 'alice', kind: 'bot' }, 'cmwalice'),
+      senderProofFor(config, { name: 'alice', kind: 'bot' }, 'cmwalice', log),
     ).toBeUndefined();
+    expect(lines).toEqual([
+      { reason: 'shape', caller: 'alice', callerKind: 'bot' },
+    ]);
+  });
+
+  test('reports each drop reason, and never the header value', () => {
+    const cases: Array<{
+      caller: { name: string; kind: 'bot' | 'mcp' };
+      value: string;
+      reason: string;
+    }> = [
+      {
+        caller: { name: 'mcp', kind: 'mcp' },
+        value: 'cmwmcp:tok',
+        reason: 'kind',
+      },
+      {
+        caller: { name: 'alice', kind: 'bot' },
+        value: 'cmwalice',
+        reason: 'shape',
+      },
+      {
+        caller: { name: 'carol', kind: 'bot' },
+        value: 'cmwcarol:tok',
+        reason: 'no_target',
+      },
+      {
+        caller: { name: 'alice', kind: 'bot' },
+        value: 'cmwbob:tok',
+        reason: 'mismatch',
+      },
+    ];
+    for (const { caller, value, reason } of cases) {
+      const { log, lines } = recorder();
+      expect(senderProofFor(config, caller, value, log)).toBeUndefined();
+      expect(lines).toEqual([
+        { reason, caller: caller.name, callerKind: caller.kind },
+      ]);
+      expect(JSON.stringify(lines)).not.toContain(value);
+    }
+  });
+
+  test('logs nothing when no header was sent, or no doorbell is configured', () => {
+    for (const value of [undefined, '', '   ']) {
+      const { log, lines } = recorder();
+      expect(
+        senderProofFor(config, { name: 'alice', kind: 'bot' }, value, log),
+      ).toBeUndefined();
+      expect(lines).toHaveLength(0);
+    }
+    const { log, lines } = recorder();
+    expect(
+      senderProofFor(null, { name: 'alice', kind: 'bot' }, 'cmwbob:tok', log),
+    ).toBeUndefined();
+    expect(lines).toHaveLength(0);
   });
 });
 
