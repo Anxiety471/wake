@@ -315,6 +315,17 @@ The version lives in `bin/wake_config.py` (`VERSION`) and is sent as `User-Agent
 
 ### Fixed
 
+- **The API labels a wake by the caller's kind and forwards the sender proof (TASK-575).** Every
+  doorbell payload said `source: bot:<from>`, including for the public `mcp` identity, which is not
+  a bot. Rakazo refuses a payload that claims a bot without a proven sender once
+  `WAKE_SENDER_REQUIRED=1`, so every wake from `mcp` was refused and stored as undelivered. The
+  payload's `source` is now `bot:<name>` only for a bot caller; any other caller is `agent:<name>`
+  with `fromAgent` set to its name, and `fromBotId` is never sent. The API also forwards the
+  caller's `x-wake-sender` header to Rakazo unchanged, and does not verify it. A bot caller that
+  sends no proof, such as the reply path `bin/wake` uses today, still stores its message, but Rakazo
+  refuses that ring until the CLI sends the header. This PR does not change the host: wake-api must
+  be redeployed before the fix reaches production.
+
 - **A wake that was sent leaves a line saying so, and one that was refused says that too (#521).** `audit()` was called only for an ask, a reply and a silent queue, so the plain `wake <bot> "...` path wrote nothing at all: a missing line could not tell a delivered wake from one that never ran, and the same silence covered `--list --ping`, `--all` and both picker forms. `send()` now takes `audit_cmd` and records both branches, the delivered one with the API's `messageId` and `seq`, and the five plain call sites ask for it. `ask()` records through the same call, so a refused ask writes `ask-refused` instead of exiting before its line, which the log's own docstring already promised.
 
 - **A dry-run ask claims a bot identity the same way a silent wake does (#499).** `--no-send`

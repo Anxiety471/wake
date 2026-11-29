@@ -91,6 +91,7 @@ function wakeBody(): Uint8Array {
     doorbellPayload({
       messageId: '11111111-1111-1111-1111-111111111111',
       from: 'alice',
+      fromKind: 'bot',
       to: 'bob',
       body: 'hello',
       event: 'message',
@@ -228,6 +229,7 @@ describe('doorbellPayload', () => {
     const payload = doorbellPayload({
       messageId: 'm1',
       from: 'alice',
+      fromKind: 'bot',
       to: 'bob',
       body: 'hello',
       event: 'message',
@@ -254,6 +256,7 @@ describe('doorbellPayload', () => {
     const payload = doorbellPayload({
       messageId: 'm4',
       from: 'alice',
+      fromKind: 'bot',
       to: 'bob',
       body: 'are you there?',
       event: 'request',
@@ -272,6 +275,7 @@ describe('doorbellPayload', () => {
     const payload = doorbellPayload({
       messageId: 'm2',
       from: 'alice',
+      fromKind: 'bot',
       to: 'bob',
       body: 'why is CI red?',
       event: 'request',
@@ -292,6 +296,7 @@ describe('doorbellPayload', () => {
     const payload = doorbellPayload({
       messageId: 'm3',
       from: 'bob',
+      fromKind: 'bot',
       to: 'alice',
       body: 'because billing',
       event: 'reply',
@@ -305,6 +310,36 @@ describe('doorbellPayload', () => {
     expect(payload.detail).toBe('reply on thread thread-1: because billing');
     // wake --reply from the asker is a 409: the asker cannot answer its own ask.
     expect(payload.detail).not.toContain('wake --reply');
+  });
+});
+
+describe('doorbellPayload sender kind', () => {
+  const base = {
+    messageId: 'm5',
+    to: 'bob',
+    body: 'ping',
+    event: 'message' as const,
+    threadId: null,
+    time: new Date('2026-11-14T16:00:00.000Z'),
+  };
+
+  test('the MCP identity is agent:mcp with fromAgent and no fromBotId', () => {
+    const payload = doorbellPayload({ ...base, from: 'mcp', fromKind: 'mcp' });
+    expect(payload.source).toBe('agent:mcp');
+    expect(payload.fromAgent).toBe('mcp');
+    expect(payload).not.toHaveProperty('fromBotId');
+    expect(payload.from).toBe('mcp');
+  });
+
+  test('a bot keeps bot:<name> and carries no fromAgent', () => {
+    const payload = doorbellPayload({
+      ...base,
+      from: 'alice',
+      fromKind: 'bot',
+    });
+    expect(payload.source).toBe('bot:alice');
+    expect(payload).not.toHaveProperty('fromAgent');
+    expect(payload).not.toHaveProperty('fromBotId');
   });
 });
 
@@ -340,6 +375,36 @@ describe('ringDoorbell', () => {
         messageId: '11111111-1111-1111-1111-111111111111',
         ref: '',
       });
+    } finally {
+      stub.close();
+    }
+  });
+
+  test('sends X-Wake-Sender only when the caller forwarded one', async () => {
+    const stub = startStub(() => ({
+      status: 200,
+      body: JSON.stringify({ ok: true, messageId: 'm', runId: 'r', seq: 1 }),
+    }));
+    try {
+      await ringDoorbell(settings(stub.url), TARGET, {
+        idempotencyKey: 'message-2',
+        body: wakeBody(),
+        senderHeader: 'cmwalice:sender-token-0123456789',
+      });
+      await ringDoorbell(settings(stub.url), TARGET, {
+        idempotencyKey: 'message-3',
+        body: wakeBody(),
+      });
+      expect(stub.requests).toHaveLength(2);
+      expect(stub.requests[0]?.headers['x-wake-sender']).toBe(
+        'cmwalice:sender-token-0123456789',
+      );
+      expect(stub.requests[1]?.headers).not.toHaveProperty('x-wake-sender');
+      // The other headers are the same whether or not a sender was proven.
+      expect(stub.requests[1]?.headers['authorization']).toBe(
+        `Bearer ${SECRET}`,
+      );
+      expect(stub.requests[1]?.headers['idempotency-key']).toBe('message-3');
     } finally {
       stub.close();
     }
@@ -616,6 +681,7 @@ describe('notifyMessage', () => {
   const message = {
     messageId: '11111111-1111-1111-1111-111111111111',
     from: 'alice',
+    fromKind: 'bot' as const,
     body: 'hello',
     event: 'message' as const,
     threadId: null,

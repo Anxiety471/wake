@@ -2,6 +2,7 @@ import { Client } from 'pg';
 import { afterAll, beforeAll, beforeEach, expect, test } from 'bun:test';
 import { buildApp } from './app.js';
 import { parseDoorbell } from './doorbell.js';
+import { generateToken, hashToken } from './token.js';
 import { assertTestDatabaseUrl } from './test-helpers/test-database.js';
 import type {
   CreatedThread,
@@ -780,4 +781,110 @@ test('one sender exhausting the cap does not silence another sender', async () =
   } finally {
     await capped.close();
   }
+});
+
+// The public MCP identity is a row of kind 'mcp'; the operator route normally
+// provisions it. These tests only need its bearer token, so insert it directly.
+async function mcpIdentity(): Promise<string> {
+  const token = generateToken();
+  await admin.query(
+    `INSERT INTO agents (name, token_hash, kind, is_private)
+     VALUES ('mcp', $1, 'mcp', false)`,
+    [hashToken(token)],
+  );
+  return token;
+}
+
+test('an MCP ask rings as agent:mcp, names it in fromAgent, and proves no bot', async () => {
+  const token = await mcpIdentity();
+  await register('bob');
+  const created = await ask(token, 'bob', 'what is open?');
+  expect(created.wake).toEqual({
+    enabled: true,
+    deliveries: [delivered('bob')],
+  });
+  expect(requests).toHaveLength(1);
+  const request = requests[0];
+  expect(request?.headers).not.toHaveProperty('x-wake-sender');
+  const payload = JSON.parse(request?.body ?? '');
+  expect(payload).toMatchObject({
+    source: 'agent:mcp',
+    fromAgent: 'mcp',
+    from: 'mcp',
+    to: 'bob',
+    event: 'request',
+  });
+  expect(payload).not.toHaveProperty('fromBotId');
+});
+
+test('a bot ask relays the x-wake-sender header it sent', async () => {
+  const alice = await register('alice');
+  await register('bob');
+  const response = await app.inject({
+    method: 'POST',
+    url: '/threads',
+    headers: {
+      ...bearer(alice.token),
+      'x-wake-sender': 'cmwalice:sender-token-0123456789',
+    },
+    payload: { to: 'bob', body: 'proven ask' },
+  });
+  expect(response.statusCode).toBe(201);
+  expect(requests).toHaveLength(1);
+  expect(requests[0]?.headers['x-wake-sender']).toBe(
+    'cmwalice:sender-token-0123456789',
+  );
+  expect(JSON.parse(requests[0]?.body ?? '')).toMatchObject({
+    source: 'bot:alice',
+    from: 'alice',
+  });
+  expect(JSON.parse(requests[0]?.body ?? '')).not.toHaveProperty('fromAgent');
+});
+
+test('a bot ask without the header still stores the thread and reports the refusal', async () => {
+  const alice = await register('alice');
+  await register('bob');
+  stubReply = {
+    status: 401,
+    body: JSON.stringify({ error: 'sender_unverified' }),
+  };
+  const created = await ask(alice.token, 'bob', 'no proof');
+  expect(created.wake).toEqual({
+    enabled: true,
+    deliveries: [
+      { agent: 'bob', delivered: false, reason: 'unauthorized', attempts: 1 },
+    ],
+  });
+  expect(requests).toHaveLength(1);
+  expect(requests[0]?.headers).not.toHaveProperty('x-wake-sender');
+});
+
+test('POST /messages and the reply route forward the sender header', async () => {
+  const alice = await register('alice');
+  const bob = await register('bob');
+  const header = 'cmwalice:sender-token-0123456789';
+  const sent = await app.inject({
+    method: 'POST',
+    url: '/messages',
+    headers: { ...bearer(alice.token), 'x-wake-sender': ` ${header} ` },
+    payload: { to: 'bob', body: 'direct' },
+  });
+  expect(sent.statusCode).toBe(201);
+  expect(requests[0]?.headers['x-wake-sender']).toBe(header);
+
+  const thread = await ask(alice.token, 'bob', 'question');
+  requests.length = 0;
+  const answer = await app.inject({
+    method: 'POST',
+    url: `/threads/${thread.threadId}/reply`,
+    headers: { ...bearer(bob.token), 'x-wake-sender': header },
+    payload: { body: 'answer' },
+  });
+  expect(answer.statusCode).toBe(201);
+  expect(requests).toHaveLength(1);
+  expect(requests[0]?.headers['x-wake-sender']).toBe(header);
+  expect(JSON.parse(requests[0]?.body ?? '')).toMatchObject({
+    source: 'bot:bob',
+    event: 'reply',
+  });
 });

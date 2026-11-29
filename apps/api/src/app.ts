@@ -18,6 +18,7 @@ import {
 import { caller } from './auth.js';
 import {
   notifyMessage,
+  senderHeaderOf,
   wakeDeliveryReasonSchema,
   wakeReportSchema,
   type DoorbellConfig,
@@ -795,6 +796,8 @@ export function buildApp(databaseUrl: string, options?: BuildAppOptions) {
             {
               messageId: row.id,
               from: sender.name,
+              fromKind: sender.kind,
+              senderHeader: senderHeaderOf(request.headers['x-wake-sender']),
               body,
               event: 'message',
               threadId: null,

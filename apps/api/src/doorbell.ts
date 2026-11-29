@@ -213,6 +213,21 @@ export function parseDoorbell(env: NodeJS.ProcessEnv): DoorbellConfig | null {
 
 export type DoorbellEvent = 'message' | 'request' | 'reply';
 
+// The kind of the caller that sent the message (AuthenticatedAgent.kind). Only a
+// bot is labelled `bot:<name>`; the public MCP identity is not a bot, and
+// labelling it one is a claim Rakazo refuses when it requires a proven sender.
+export type DoorbellSenderKind = 'bot' | 'mcp';
+
+// The inbound `x-wake-sender` header, trimmed; undefined when absent or blank.
+// It is forwarded as the caller sent it: Rakazo decides whether it is valid.
+export function senderHeaderOf(value: unknown): string | undefined {
+  if (typeof value !== 'string') {
+    return undefined;
+  }
+  const trimmed = value.trim();
+  return trimmed === '' ? undefined : trimmed;
+}
+
 // Field names follow bin/wake so a recipient's routine keeps working when the
 // CLI becomes a client of this API. The thread wording does not: an API thread
 // lives in Postgres, and `wake --reply` reads the CLI's shared-folder store, so
@@ -235,6 +250,9 @@ export type DoorbellPayload = {
   replyToken: string | null;
   from: string;
   to: string;
+  // Set only when the sender is not a bot: Rakazo reads it as the non-bot
+  // sender's name. A bot's payload carries `source` alone, as it always did.
+  fromAgent?: string;
 };
 
 export function replyHint(threadId: string): string {
@@ -264,6 +282,7 @@ function detailFor(input: {
 export function doorbellPayload(input: {
   messageId: string;
   from: string;
+  fromKind: DoorbellSenderKind;
   to: string;
   body: string;
   event: DoorbellEvent;
@@ -271,12 +290,14 @@ export function doorbellPayload(input: {
   replyToken?: string | null;
   time: Date;
 }): DoorbellPayload {
+  const bot = input.fromKind === 'bot';
   return {
     // The CLI sends WAKE_DEPTH, 0 for a normal bot (bin/wake:417, docs/protocol.md).
     // A receiver that exports it and runs through wake-run reaches depth 2, where
     // wake refuses, so 1 here would strangle its completion wakes.
     depth: 0,
-    source: `bot:${input.from}`,
+    // `bot:` names a bot; any other caller is `agent:` and says so in fromAgent.
+    source: bot ? `bot:${input.from}` : `agent:${input.from}`,
     event: input.event,
     level: 'info',
     detail: detailFor(input),
@@ -295,6 +316,7 @@ export function doorbellPayload(input: {
     replyToken: input.replyToken ?? null,
     from: input.from,
     to: input.to,
+    ...(bot ? {} : { fromAgent: input.from }),
   };
 }
 
@@ -417,7 +439,13 @@ async function readCapped(
 export async function ringDoorbell(
   config: DoorbellSettings,
   target: DoorbellTarget,
-  request: { idempotencyKey: string; body: Uint8Array },
+  request: {
+    idempotencyKey: string;
+    body: Uint8Array;
+    // Raw `<botId>:<token>` from the caller's x-wake-sender header. Sent only
+    // when given, and never verified here: Rakazo's gate decides.
+    senderHeader?: string | undefined;
+  },
 ): Promise<DoorbellAttempt> {
   if (request.body.byteLength > DOORBELL_MAX_BODY_BYTES) {
     return {
@@ -428,6 +456,15 @@ export async function ringDoorbell(
     };
   }
   const url = `${config.url}/${encodeURIComponent(target.botId)}/webhook`;
+  const headers: Record<string, string> = {
+    authorization: `Bearer ${target.secret}`,
+    'content-type': 'application/json',
+    'idempotency-key': request.idempotencyKey,
+    'user-agent': DOORBELL_USER_AGENT,
+  };
+  if (request.senderHeader !== undefined && request.senderHeader !== '') {
+    headers['X-Wake-Sender'] = request.senderHeader;
+  }
   let attempts = 0;
   let last: DoorbellAttempt = {
     delivered: false,
@@ -440,12 +477,7 @@ export async function ringDoorbell(
     try {
       const response = await fetch(url, {
         method: 'POST',
-        headers: {
-          authorization: `Bearer ${target.secret}`,
-          'content-type': 'application/json',
-          'idempotency-key': request.idempotencyKey,
-          'user-agent': DOORBELL_USER_AGENT,
-        },
+        headers,
         body: request.body,
         // A 3xx is a configuration error (http:// instead of https://), not
         // something a repeat fixes: read it as a status and report `rejected`
@@ -497,6 +529,10 @@ export function capKey(from: string, to: string): string {
 export type NotifyMessage = {
   messageId: string;
   from: string;
+  // The caller's kind (caller(request).kind): decides `bot:` vs `agent:`.
+  fromKind: DoorbellSenderKind;
+  // Raw x-wake-sender from the caller, if it sent one (see senderHeaderOf).
+  senderHeader?: string | undefined;
   body: string;
   event: DoorbellEvent;
   threadId: string | null;
@@ -660,6 +696,7 @@ export async function notifyMessage(
         doorbellPayload({
           messageId: message.messageId,
           from: message.from,
+          fromKind: message.fromKind,
           to: agent.name,
           body: message.body,
           event: message.event,
@@ -673,6 +710,7 @@ export async function notifyMessage(
         // recipient: a retry after a timeout can never run a bot twice.
         idempotencyKey: message.messageId,
         body,
+        senderHeader: message.senderHeader,
       });
       const fields = {
         messageId: message.messageId,

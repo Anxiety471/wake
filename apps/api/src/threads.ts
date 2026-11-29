@@ -16,6 +16,7 @@ import {
 import { caller, type AuthenticatedAgent } from './auth.js';
 import {
   notifyMessage,
+  senderHeaderOf,
   wakeReportSchema,
   type DoorbellConfig,
 } from './doorbell.js';
@@ -598,6 +599,8 @@ export function registerThreadRoutes(
           {
             messageId: posted.id,
             from: sender.name,
+            fromKind: sender.kind,
+            senderHeader: senderHeaderOf(request.headers['x-wake-sender']),
             body,
             event: 'request',
             threadId,
@@ -946,6 +949,8 @@ export function registerThreadRoutes(
         {
           messageId: posted.id,
           from: agent.name,
+          fromKind: agent.kind,
+          senderHeader: senderHeaderOf(request.headers['x-wake-sender']),
           body,
           event: 'reply',
           threadId: state.id,
