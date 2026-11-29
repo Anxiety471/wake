@@ -1703,6 +1703,62 @@ class DirectoryTests(WakeTestCase):
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(r.stdout.strip(), "wake " + wake_config.VERSION)
 
+class RecipientPickTests(WakeTestCase):
+    """A recipient is an exact alias, id or full name, or a pick the roles make unambiguous.
+    Substrings and ties never pick: the caller gets the roster or the candidates and chooses."""
+
+    ROSTER = (
+        "code\tbot-code-0001\tEngineer Bot · Software\topen\tcode: implement, review of a design\n"
+        "ui\tbot-ui-0002\tSuki · UI/UX\topen\tscreen design, layout, flow\n"
+        "dns\tbot-dns-0003\tCloudflare Manager\topen\tdns and domains\n"
+    )
+
+    def setUp(self):
+        super().setUp()
+        with open(os.path.join(self.cfg, "bots.tsv"), "w", encoding="utf-8") as f:
+            f.write(self.ROSTER)
+
+    def test_exact_alias_id_or_full_name_resolves(self):
+        for q in ("code", "bot-code-0001", "Engineer Bot · Software"):
+            r = self.wake("--info", q)
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            self.assertIn("id       bot-code-0001", r.stdout)
+
+    def test_substring_of_a_name_or_alias_does_not_pick(self):
+        r = self.wake("--info", "eng")
+        self.assertEqual(r.returncode, 1)
+        self.assertNotIn("id       ", r.stdout)
+        self.assertIn("code", r.stdout)  # the roster, so the caller can choose
+        self.assertIn("ui", r.stdout)
+        r = self.wake("--ask", "Cloud", "hello", "--no-send")
+        self.assertEqual(r.returncode, 1)
+        self.assertNotIn("opened with", r.stdout)
+
+    def test_whole_words_only_and_stopwords_never_match(self):
+        for q in ("it", "the", "bot", "ux"):
+            r = self.wake("--info", q)
+            self.assertEqual(r.returncode, 1, q)
+            self.assertNotIn("id       ", r.stdout, q)
+
+    def test_tie_lists_candidates_instead_of_picking(self):
+        r = self.wake("--info", "design")
+        self.assertEqual(r.returncode, 1)
+        self.assertNotIn("id       ", r.stdout)
+        self.assertIn("code", r.stdout)
+        self.assertIn("ui", r.stdout)
+
+    def test_unique_top_score_picks(self):
+        r = self.wake("--info", "screen layout")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("id       bot-ui-0002", r.stdout)
+
+    def test_who_lists_every_candidate_in_registry_order_on_ties(self):
+        r = self.wake("--who", "design")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        rows = [line.split("\t")[0] for line in r.stdout.splitlines()]
+        self.assertEqual(rows, ["code", "ui"])
+
+
     def guest(self, env=None):
         """A guest shell: WAKE_HOSTOPS points at a stub that records every command it is given."""
         log = os.path.join(self.tmp, "hostops.log")
