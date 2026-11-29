@@ -1735,10 +1735,15 @@ class RecipientPickTests(WakeTestCase):
         self.assertNotIn("opened with", r.stdout)
 
     def test_whole_words_only_and_stopwords_never_match(self):
-        for q in ("it", "the", "bot", "ux"):
+        for q in ("it", "the", "to", "of", "bot"):
             r = self.wake("--info", q)
             self.assertEqual(r.returncode, 1, q)
             self.assertNotIn("id       ", r.stdout, q)
+
+    def test_two_letter_terms_match_their_owner(self):
+        r = self.wake("--info", "ux")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("id       bot-ui-0002", r.stdout)
 
     def test_tie_lists_candidates_instead_of_picking(self):
         r = self.wake("--info", "design")

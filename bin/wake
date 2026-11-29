@@ -85,7 +85,9 @@ def load():
     return rows
 
 
-PICK_STOPWORDS = frozenset("the and for with from that this bot bots".split())
+PICK_STOPWORDS = frozenset(
+    "the and for with from that this bot bots it to of in on is an or at by be do me my we up no so as if".split()
+)
 
 
 def words_of(text):
@@ -94,9 +96,9 @@ def words_of(text):
 
 def by_role(words, bots):
     """(score, bot) for every bot whose role or name shares whole words with the query, best first,
-    private ones last within a score. Stopwords and words under 3 letters never count. Ties keep the
+    private ones last within a score. Stopwords and one-letter words never count. Ties keep the
     registry order: the caller decides from the scores, nothing here picks by name."""
-    want = {w for x in words for w in words_of(x) if len(w) >= 3 and w not in PICK_STOPWORDS}
+    want = {w for x in words for w in words_of(x) if len(w) >= 2 and w not in PICK_STOPWORDS}
     scored = []
     for b in bots:
         n = len(want & words_of(b["role"] + " " + b["name"]))
