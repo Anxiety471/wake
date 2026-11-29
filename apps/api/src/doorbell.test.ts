@@ -509,12 +509,18 @@ describe('senderProofFor', () => {
   });
 
   test('logs nothing when no header was sent, or no doorbell is configured', () => {
-    for (const value of [undefined, '', '   ']) {
-      const { log, lines } = recorder();
-      expect(
-        senderProofFor(config, { name: 'alice', kind: 'bot' }, value, log),
-      ).toBeUndefined();
-      expect(lines).toHaveLength(0);
+    // The guard runs before the kind check, so an absent header is silent for
+    // the MCP identity too, not only for a bot.
+    const callers: Array<{ name: string; kind: 'bot' | 'mcp' }> = [
+      { name: 'alice', kind: 'bot' },
+      { name: 'mcp', kind: 'mcp' },
+    ];
+    for (const caller of callers) {
+      for (const value of [undefined, '', '   ']) {
+        const { log, lines } = recorder();
+        expect(senderProofFor(config, caller, value, log)).toBeUndefined();
+        expect(lines).toHaveLength(0);
+      }
     }
     const { log, lines } = recorder();
     expect(

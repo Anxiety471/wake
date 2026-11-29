@@ -148,8 +148,8 @@ when all of these hold, and drops it otherwise:
 A dropped proof is not an error: no header is sent, the message is stored, and
 Rakazo refuses the claim as below. A dropped proof is logged at info as
 `sender proof dropped`, with its reason (`kind`, `shape`, `no_target` or
-`mismatch`) and the caller's name; the header value, and any part of it, is
-never logged. The API does not verify the token; Rakazo does. The header is
+`mismatch`), the caller's name (`caller`) and its kind (`callerKind`); the header
+value, and any part of it, is never logged. The API does not verify the token; Rakazo does. The header is
 redacted from request logs, so a token never appears in the incoming-request
 line.
 
