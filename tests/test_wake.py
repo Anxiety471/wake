@@ -1515,6 +1515,43 @@ class ApiThreadReplyTests(WakeTestCase):
         self.assertNotIn("authorization", headers)
         self.assertEqual(req["json"], {"body": "the answer"})
 
+    def test_a_bot_that_holds_its_sender_proof_sends_it_on_the_reply(self):
+        """#582: the reply route rings the asker through the API, and the API forwards a
+        sender proof to the edge only when the caller is a bot that names itself. Without
+        this header every bot-originated reply is refused 401 sender_unverified at the ring
+        while the message is still stored."""
+        env = self.api_env()
+        env["WAKE_SENDER_BOT_ID"] = "bot-engineer-0002"
+        env["WAKE_SENDER_TOKEN"] = "sender-token-abc"
+        r = self.wake("--reply", self.UUID, "the answer", env=env)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        [req] = self.api.requests
+        self.assertEqual(req["headers"]["X-Wake-Sender"], "bot-engineer-0002:sender-token-abc")
+        self.assertEqual(req["headers"]["Authorization"], "Bearer bob-agent-token")
+
+    def test_a_reply_without_a_sender_proof_carries_no_header(self):
+        """No proof, no header: the API drops what it cannot bind and the edge refuses the
+        claim, which is the behaviour before this change."""
+        r = self.wake("--reply", self.UUID, "the answer", env=self.api_env())
+        self.assertEqual(r.returncode, 0, r.stderr)
+        [req] = self.api.requests
+        self.assertNotIn("X-Wake-Sender", req["headers"])
+
+    def test_a_reply_that_holds_only_the_reply_token_sends_no_sender_header(self):
+        """The reply token names no bot, so it is not a sender proof: a shell with the token
+        and no WAKE_SENDER_TOKEN must not send a half-formed header."""
+        env = {
+            "WAKE_SOURCE": "bot:engineer",
+            "WAKE_API": self.api.base,
+            "WAKE_REPLY_TOKEN": "thread-token-abc",
+            "WAKE_SENDER_BOT_ID": "bot-engineer-0002",
+        }
+        r = self.wake("--reply", self.UUID, "the answer", env=env)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        [req] = self.api.requests
+        self.assertNotIn("X-Wake-Sender", req["headers"])
+        self.assertEqual(req["headers"]["X-Wake-Reply-Token"], "thread-token-abc")
+
     def test_the_agent_token_is_the_only_credential_sent_when_both_are_configured(self):
         """The docs say the reply token is sent when WAKE_AGENT_TOKEN is absent. Sending both
         left the reply token unspent: the route reads the bearer first, so the thread token

@@ -159,11 +159,13 @@ With `WAKE_SENDER_REQUIRED=1`, Rakazo refuses a payload that claims a bot
 `401 {"error":"sender_unverified"}`, is not retried, and reaches the sender as
 `unauthorized` in the delivery report. The message is still stored.
 
-A bot-originated `POST /threads` or `POST /threads/:id/reply` carries no sender
-proof yet: `bin/wake` answers through this route with its agent token or reply
-token and sends no `x-wake-sender`. Rakazo therefore refuses that ring until the
-CLI sends the header. This is a follow-up, not part of the change that added the
-forwarding.
+A bot-originated `POST /threads` or `POST /threads/:id/reply` carries a proof
+when the CLI has one: `bin/wake` sends `X-Wake-Sender: <botId>:<token>` on that
+call when the platform exported `WAKE_SENDER_BOT_ID` and `WAKE_SENDER_TOKEN` into
+the run, and the API forwards it under the rules above. A shell holding only a
+thread's reply token names no bot, so it sends no proof and Rakazo refuses that
+ring; the message is still stored. The host needs the wake-api build that
+forwards the header before either case changes a delivery.
 
 ## Configuration
 

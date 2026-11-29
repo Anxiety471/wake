@@ -1120,6 +1120,15 @@ def api_reply(tid, text):
         headers["Authorization"] = "Bearer " + token
     elif reply_token:
         headers["X-Wake-Reply-Token"] = reply_token
+    # The reply route rings the asker through the API, and the API forwards a sender
+    # proof to the edge only when the caller is a bot and names itself. A bot that
+    # answers with no proof is refused 401 sender_unverified at that ring even though
+    # its message is stored (TASK-582). Both parts come from the platform: the bot id
+    # this run is, and the token minted for it.
+    sender_id = (CFG.get("WAKE_SENDER_BOT_ID") or "").strip()
+    sender_token = (CFG.get("WAKE_SENDER_TOKEN") or "").strip()
+    if sender_id and sender_token:
+        headers["X-Wake-Sender"] = sender_id + ":" + sender_token
     req = urllib.request.Request(
         f"{base}/threads/{urllib.parse.quote(tid)}/reply",
         data=json.dumps({"body": text}).encode(),
