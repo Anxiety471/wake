@@ -384,7 +384,7 @@ Depth alone does not stop an ask/reply ping-pong, because every reply is a fresh
 
 `--force` skips all of these. Agents are told not to use it: if the guard trips, stop and tell a human.
 
-Every ask, reply and refusal is appended to `$WAKE_RATE_DIR/wake-audit-<uid>.log` as one JSON line (`cmd`, `source`, `bot`, `thread`, `rc`, `text`), so a refused or failed answer is visible instead of looking like a delivered one. The log never holds key material.
+Every ask, reply, send and refusal is appended to `$WAKE_RATE_DIR/wake-audit-<uid>.log` as one JSON line (`cmd`, `source`, `bot`, `thread`, `rc`, `text`), so a refused or failed wake is visible instead of looking like a delivered one. `cmd` is one of `ask`, `ask-refused`, `reply`, `reply-refused`, `send`, `send-refused` and `silent`, and a delivered send also carries the API's receipt, `messageId` and `seq`, so its line proves that send rather than hinting at it. The log is best effort: a line proves what happened, while a missing line proves nothing, because a run that cannot append to it carries on. The log never holds key material.
 
 Each request also carries an `Idempotency-Key` derived from bot, source, event, detail and a 10-minute bucket, so a retried identical wake can be deduplicated by the server.
 

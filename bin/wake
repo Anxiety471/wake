@@ -239,6 +239,7 @@ def update_all(bots, source, ping, force):
                     force,
                     quiet=True,
                     silent=operator_tone(),
+                    audit_cmd="send",
                 )
                 pg = "ignored" if "ignored" in (body or "") else "sent"
             except SystemExit as e:
@@ -254,7 +255,7 @@ def message_all(bots, text, source, event, level, ref, force):
         if b["kind"] != "open" or source == "bot:" + b["alias"]:
             continue
         try:
-            send(b, source, event, level, text, ref, force, quiet=True, silent=operator_tone())
+            send(b, source, event, level, text, ref, force, quiet=True, silent=operator_tone(), audit_cmd="send")
         except SystemExit as e:
             failed += 1
             print(f"failed {b['alias']}: {str(e)[:120]}")
@@ -753,27 +754,53 @@ def audit_file():
     return os.path.join(CFG["WAKE_RATE_DIR"], f"wake-audit-{os.getuid()}.log")
 
 
-def audit(cmd, source, text, tid="", bot="", rc=0):
-    """One line per ask, reply and refusal, so a refusal leaves a trace instead of looking like a delivered answer."""
+def audit(cmd, source, text, tid="", bot="", rc=0, extra=None):
+    """One line per ask, reply, send and refusal, so a refusal leaves a trace instead of looking like a
+    delivered answer. extra carries a send's receipt (the API's messageId and seq), the part that turns
+    the line from a hint into local proof of that send."""
     try:
         with open(audit_file(), "a") as f:
-            f.write(
-                json.dumps(
-                    {
-                        "ts": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
-                        "cmd": cmd,
-                        "source": source,
-                        "bot": bot,
-                        "thread": tid,
-                        "rc": rc,
-                        "text": text[:200],
-                    },
-                    ensure_ascii=False,
-                )
-                + "\n"
-            )
+            row = {
+                "ts": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
+                "cmd": cmd,
+                "source": source,
+                "bot": bot,
+                "thread": tid,
+                "rc": rc,
+                "text": text[:200],
+            }
+            if extra:
+                row.update(extra)
+            f.write(json.dumps(row, ensure_ascii=False) + "\n")
     except OSError:
         pass
+
+
+def thread_of(ref):
+    """The bare thread id a ref names, so a send keeps the thread column ask() writes."""
+    return ref[7:] if ref.startswith("thread:") else ref
+
+
+def receipt_of(body):
+    """The API's receipt for a delivered wake: its messageId and seq, when the body carries them.
+
+    Parsed defensively and left empty on anything else, so an API that answers without a receipt still
+    writes the send line, just without one.
+    """
+    try:
+        answer = json.loads(body)
+    except (TypeError, ValueError):
+        return {}
+    if not isinstance(answer, dict):
+        return {}
+    return {
+        k: answer[k] for k in ("messageId", "seq") if isinstance(answer.get(k), (str, int)) and answer[k] is not None
+    }
+
+
+def send_audit(cmd, source, bot, ref, text, rc=0, extra=None):
+    """The record of one send, refused or delivered."""
+    audit(cmd, source, text, thread_of(ref), bot, rc, extra)
 
 
 def age_hours(ts):
@@ -822,7 +849,7 @@ def read_key(path):
         return r.stdout.strip()
 
 
-def send(b, source, event, level, detail, ref, force=False, quiet=False, silent=None):
+def send(b, source, event, level, detail, ref, force=False, quiet=False, silent=None, audit_cmd=None, audit_text=None):
     if silent is None:
         silent = tone_for(source)
     # A wake labelled with the recipient's own alias is a bot waking itself: the run it starts is the
@@ -839,6 +866,7 @@ def send(b, source, event, level, detail, ref, force=False, quiet=False, silent=
     depth = guard(b, force)
     key = read_key(ensure_key(b))
     message = detail
+    note = message if audit_text is None else audit_text
     detail = (detail + " | " + context()).strip(" |")
     if silent:
         detail = detail + " | " + SILENT_TAIL
@@ -886,9 +914,13 @@ def send(b, source, event, level, detail, ref, force=False, quiet=False, silent=
             body = r.read().decode()
             if not quiet:
                 print(f"woke {b['name']}: {r.status} {body[:200]}")
+            if audit_cmd:
+                send_audit(audit_cmd, source, b["alias"], ref, note, 0, receipt_of(body))
             return body
     except urllib.error.HTTPError as e:
         body = e.read().decode()[:200]
+        if audit_cmd:
+            send_audit(audit_cmd + "-refused", source, b["alias"], ref, note, e.code)
         hint = {
             404: " (no enabled webhook routine on that bot; ask an admin to enable one)",
         }.get(e.code, "")
@@ -990,11 +1022,13 @@ def ask(b, text, wait, level, source, force, no_send=False, silent=False):
         },
     )
     detail = f'{text} [thread {tid}] reply: wake --reply {tid} "YOUR ANSWER"'
-    if not no_send:
-        send(b, source, "request", level, detail, "thread:" + tid, force, silent=tone)
-    else:
+    if no_send:
         print(f"[dry-run] would ask {b['alias']}: {detail}")
-    audit("ask", source, text, tid, b["alias"], 99 if no_send else 0)
+        audit("ask", source, text, tid, b["alias"], 99)
+    else:
+        # send() writes the ask row, so a refused send lands as ask-refused instead of sys.exit()ing
+        # past the record and leaving a refusal that looks like it never happened.
+        send(b, source, "request", level, detail, "thread:" + tid, force, silent=tone, audit_cmd="ask", audit_text=text)
     print(f"thread {tid} opened with {b['alias']}" + (f"; waiting up to {wait}s" if wait else ""))
     if not wait:
         return 0
@@ -1698,7 +1732,7 @@ if not a.target:
     if not b:
         sys.exit("no match")
     msg = rest or input("message: ").strip()
-    send(b, a.source, a.event, a.level, msg, a.ref, a.force)
+    send(b, a.source, a.event, a.level, msg, a.ref, a.force, audit_cmd="send")
     sys.exit(0)
 
 # `wake <alias> <message...>`: plain one-way message; `wake <other> ...` falls through to the legacy form
@@ -1709,10 +1743,10 @@ if b and a.message:
     if a.silent:
         queue_silent(b, " ".join(a.message), a.source)
         sys.exit(0)
-    send(b, a.source, a.event, a.level, " ".join(a.message), a.ref, a.force)
+    send(b, a.source, a.event, a.level, " ".join(a.message), a.ref, a.force, audit_cmd="send")
     sys.exit(0)
 if not a.message:
     sys.exit(f"unknown bot '{a.target}'. Run wake --list")
 # legacy: `wake <source> <event> [detail...]` reports to the default bot
 lead = resolve(DEFAULT_BOT, bots) or sys.exit(f"default bot {DEFAULT_BOT!r} (WAKE_BOT) is not in the registry")
-send(lead, a.target, a.message[0], a.level, " ".join(a.message[1:]), a.ref, a.force)
+send(lead, a.target, a.message[0], a.level, " ".join(a.message[1:]), a.ref, a.force, audit_cmd="send")
