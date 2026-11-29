@@ -849,13 +849,14 @@ def send(b, source, event, level, detail, ref, force=False, quiet=False, silent=
         # The chip is display text and the receiver falls back to `detail`; a lost wake is worse.
         payload.pop("message", None)
     idem = hashlib.sha256(f"{b['id']}|{source}|{event}|{detail}|{int(time.time() // 600)}".encode()).hexdigest()[:32]
+    sender_header = sender["id"] + ":" + sender_token if sender and sender_token else ""
     req = urllib.request.Request(
         f"{BASE}/{b['id']}/webhook",
         data=json.dumps(payload).encode(),
         method="POST",
         headers={
             "Authorization": "Bearer " + key,
-            **({"X-Wake-Sender": sender["id"] + ":" + sender_token} if sender and sender_token else {}),
+            **({"X-Wake-Sender": sender_header} if sender_header else {}),
             "Content-Type": "application/json",
             "Idempotency-Key": idem,
             "User-Agent": "wake-cli/" + wake_config.VERSION,
@@ -870,9 +871,20 @@ def send(b, source, event, level, detail, ref, force=False, quiet=False, silent=
     except urllib.error.HTTPError as e:
         body = e.read().decode()[:200]
         hint = {
-            401: f" (key rejected; try wake --setup {b['alias']} --rotate)",
             404: " (no enabled webhook routine on that bot; ask an admin to enable one)",
         }.get(e.code, "")
+        if e.code == 401:
+            # The API answers a refused webhook key and a refused sender token the same way, so the
+            # hint must name the credential this wake actually carried. Rotating the key cannot fix
+            # a sender token, and a gate refusal is not a key problem either (#276).
+            if sender_header:
+                hint = " (the sender identity was refused, not the key: check WAKE_SENDER_TOKEN for this bot)"
+            elif "sender_unverified" in body:
+                hint = (
+                    " (the API requires a sender token and this wake carried none; run commands from the bot's own run)"
+                )
+            else:
+                hint = f" (key rejected; try wake --setup {b['alias']} --rotate)"
         sys.exit(f"{e.code} {body}{hint}")
     except urllib.error.URLError as e:
         sys.exit(f"cannot reach {BASE}: {e.reason}")

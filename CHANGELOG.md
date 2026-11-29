@@ -1190,6 +1190,14 @@ The version lives in `bin/wake_config.py` (`VERSION`) and is sent as `User-Agent
   a "Rotating a doorbell secret" section that lists the three copies, the restart the second
   one needs, and the one-send-per-bot check that proves them equal, and
   `deploy/README.md` section 2 points at it.
+- **A refused send says which credential was refused (#490).** Every `401` was told "key rejected;
+  try wake --setup --rotate", and that is only one of the three causes. A sender token the edge
+  refuses, and the `sender_unverified` answer a gate gives a wake that carried no token, both
+  arrive as `401`, so a bot holding a bad `WAKE_SENDER_TOKEN` was sent to rotate the recipient's
+  webhook key -- which cannot fix either. The hint now names the credential the wake carried: a
+  refused sender identity points at `WAKE_SENDER_TOKEN`, a `sender_unverified` body points at the
+  missing token, and only a plain `401` still means the key.
+
 
 ## [0.2.0] - 2026-11-15
 

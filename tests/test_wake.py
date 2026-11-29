@@ -60,6 +60,7 @@ class FakeWebhook:
     def __init__(self):
         self.requests = []
         self.status = {}
+        self.body = {}  # bot -> body a refusal answers with
         outer = self
 
         class Handler(BaseHTTPRequestHandler):
@@ -71,7 +72,7 @@ class FakeWebhook:
                     {"path": self.path, "bot": bot, "headers": dict(self.headers), "json": json.loads(body or b"{}")}
                 )
                 code = outer.status.get(bot, 200) if bot else 404
-                out = json.dumps({"ok": code == 200}).encode()
+                out = json.dumps(outer.body.get(bot, {"ok": code == 200})).encode()
                 self.send_response(code)
                 self.send_header("Content-Type", "application/json")
                 self.send_header("Content-Length", str(len(out)))
@@ -391,6 +392,28 @@ class SenderTokenTests(WakeTestCase):
         self.assertEqual(r.returncode, 0, r.stderr)
         [req] = self.hook.requests
         self.assertNotIn("X-Wake-Sender", req["headers"])
+
+    def test_a_refused_sender_token_does_not_blame_the_webhook_key(self):
+        """A 401 can refuse the sender identity rather than the key, and rotating the key would
+        not fix that: the hint has to name the credential the wake actually carried (#490)."""
+        self.put_key("bot-coordinator-0001")
+        self.hook.status["bot-coordinator-0001"] = 401
+        r = self.wake("coordinator", "hi", env={"WAKE_SOURCE": "bot:engineer", "WAKE_SENDER_TOKEN": "sender-token-abc"})
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("sender identity was refused", r.stderr)
+        self.assertIn("WAKE_SENDER_TOKEN", r.stderr)
+        self.assertNotIn("key rejected", r.stderr)
+
+    def test_a_gate_refusal_without_a_token_names_the_sender_gate(self):
+        """The API says sender_unverified when a token is required and none arrived; that is not a
+        rejected key either."""
+        self.put_key("bot-coordinator-0001")
+        self.hook.status["bot-coordinator-0001"] = 401
+        self.hook.body["bot-coordinator-0001"] = {"error": "sender_unverified"}
+        r = self.wake("coordinator", "hi", env={"WAKE_SOURCE": "bot:engineer"})
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("sender token", r.stderr)
+        self.assertNotIn("key rejected", r.stderr)
 
     def test_no_header_when_the_label_names_no_bot_of_this_fleet(self):
         self.put_key("bot-coordinator-0001")
