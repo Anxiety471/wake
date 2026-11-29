@@ -909,7 +909,7 @@ def send(b, source, event, level, detail, ref, force=False, quiet=False, silent=
         sys.exit(f"cannot reach {BASE}: {e.reason}")
 
 
-def silent_sender_refusal(b, source):
+def silent_sender_refusal(source):
     """Why this host must not write a silent record for this sender, or None.
 
     A silent wake appends to the shared thread store instead of POSTing, so no edge resolves
@@ -940,7 +940,7 @@ def queue_silent(b, text, source, kind="note", what="message"):
     no run. The record still lands in the shared store and the recipient finds it with
     `wake --pending`; the cost is latency, paid in exchange for a guarantee.
     """
-    refusal = silent_sender_refusal(b, source)
+    refusal = silent_sender_refusal(source)
     if refusal:
         audit("silent-refused", source, text, "", b["alias"], 1)
         sys.exit(refusal)
@@ -1305,6 +1305,11 @@ def reply(tid, text, source, notify, force, silent=False, notify_explicit=False,
     # which is the whole cost --silent was chosen to avoid (#242).
     if head.get("silent") is True and not notify_explicit:
         silent = True
+    if silent and silent_sender_refusal(source):
+        # The notification would be a stored record claiming this bot wrote it, and on a host that
+        # requires a proven sender that record cannot be proof. The reply is still recorded; it
+        # simply does not ring or queue, which is what --no-ring already offers (#499).
+        silent, no_ring = False, True
     mine_inbox = os.environ.get("WAKE_INBOX", "")
     is_target = bool(reply_to) and source == reply_to
     # A label is not proof: --source is free text, so any bot can claim human:joshua. The owner's own

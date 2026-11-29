@@ -1594,6 +1594,27 @@ class SilentDeliveryTests(WakeTestCase):
         self.assertIn("WAKE_SENDER_REQUIRED=1", r.stderr)
         self.assertFalse(os.path.isdir(os.path.join(self.state, "threads")))
 
+    def test_a_silent_reply_records_the_answer_but_does_not_queue_a_bot_notification(self):
+        """A reply's notification is stored, not POSTed, so on a host that requires a proven sender
+        the answer still lands in the thread and the asker is left to read it (#499)."""
+        self.put_key("bot-engineer-0002")
+        r = self.wake("--ask", "engineer", "is CI green?", "--silent", env={"WAKE_SOURCE": "bot:coordinator"})
+        tid = re.search(r"thread (\S+)", r.stdout).group(1)
+        r = self.wake(
+            "--reply",
+            tid,
+            "yes",
+            env={"WAKE_SOURCE": "bot:engineer", "WAKE_SENDER_REQUIRED": "1"},
+        )
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("no ring", r.stdout)
+        self.assertEqual(self.thread(tid)[1]["text"], "yes")
+        for name in os.listdir(os.path.join(self.state, "threads")):
+            if name == tid + ".jsonl":
+                continue
+            with open(os.path.join(self.state, "threads", name)) as f:
+                self.assertNotIn("yes", f.read(), "a bot notification was queued silently")
+
     def test_a_human_silent_note_still_queues_where_a_sender_must_be_proven(self):
         """The rule is about a bot identity: a human or agent label names no bot, and the store has
         always trusted the local uid for those."""
