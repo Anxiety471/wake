@@ -159,10 +159,15 @@ With `WAKE_SENDER_REQUIRED=1`, Rakazo refuses a payload that claims a bot
 `401 {"error":"sender_unverified"}`, is not retried, and reaches the sender as
 `unauthorized` in the delivery report. The message is still stored.
 
-A bot-originated `POST /threads` or `POST /threads/:id/reply` carries a proof
-when the CLI has one: `bin/wake` sends `X-Wake-Sender: <botId>:<token>` on that
-call when the platform exported `WAKE_SENDER_BOT_ID` and `WAKE_SENDER_TOKEN` into
-the run, and the API forwards it under the rules above. A shell holding only a
+A bot-originated `POST /threads/:id/reply` carries a proof when the CLI has one:
+`bin/wake --reply` sends `X-Wake-Sender: <botId>:<token>` on that call when the
+platform exported `WAKE_SENDER_BOT_ID` and `WAKE_SENDER_TOKEN` into the run and
+the pair has the shape above. A pair that does not (an empty or over-long bot id,
+an empty token, whitespace or a line break anywhere) is not sent: the CLI prints
+`WAKE_SENDER_BOT_ID/WAKE_SENDER_TOKEN did not form a valid X-Wake-Sender value, so
+the reply carries no proof` once, without the value, and the reply goes out
+without a proof. The API forwards a proof under the rules above. The CLI does not
+send one on `POST /threads`, which it never calls. A shell holding only a
 thread's reply token names no bot, so it sends no proof and Rakazo refuses that
 ring; the message is still stored. The host needs the wake-api build that
 forwards the header before either case changes a delivery.
@@ -240,7 +245,15 @@ must report `delivered: true`.
 ```
 
 `enabled: false` means this server has no doorbell targets. An empty
-`deliveries` with `enabled: true` means no recipient had a target. A failed
+`deliveries` with `enabled: true` means no recipient had a target. `bin/wake --reply`
+reports an undelivered ring on a reply the API stored (`201`, exit `0`) with a
+second line per recipient that was not woken, and records the same in its audit
+row as `undelivered`:
+`note: the API stored the reply but did not wake <agent> (<reason>): no run started`.
+The CLI also refuses a redirect from the API instead of following it, because
+following one would re-send the bearer and the sender proof to another origin: a
+`3xx` exits non-zero with `the wake API answered a redirect, which is not an
+answer: check WAKE_API`. The webhook POST `bin/wake` makes is refused the same way. A failed
 delivery is never an error for the send: the message is already committed, and
 turning that into a 5xx would make the sender retry and duplicate it. The
 delivery log line carries `messageId`, `agent`, `botId`, `delivered`, `reason`,

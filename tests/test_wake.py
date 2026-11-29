@@ -108,6 +108,7 @@ class FakeWakeApi:
         self.threads = []  # GET /threads rows, as the API returns them
         self.thread = {}  # uuid -> GET /threads/<id> body
         self.get_status = {}  # uuid, or "list", -> status for a read
+        self.report = {}  # uuid -> the `wake` field a 201 answer carries (the doorbell report)
         outer = self
 
         class Handler(BaseHTTPRequestHandler):
@@ -135,6 +136,8 @@ class FakeWakeApi:
                         "createdAt": "2026-11-16T04:00:00+08:00",
                         "status": "answered",
                     }
+                    if tid in outer.report:
+                        payload["wake"] = outer.report[tid]
                 else:
                     payload = {"error": outer.error.get(tid, "refused")}
                 self._answer(code, payload)
@@ -392,6 +395,18 @@ class SenderTokenTests(WakeTestCase):
         self.assertEqual(r.returncode, 0, r.stderr)
         [req] = self.hook.requests
         self.assertNotIn("X-Wake-Sender", req["headers"])
+
+    def test_a_webhook_redirect_is_refused_and_the_key_is_not_resent(self):
+        """The webhook POST carries the recipient's key as a bearer; a redirect must not carry it
+        to another origin, so the send fails and the target receives nothing."""
+        self.put_key("bot-coordinator-0001")
+        base, server = redirecting_server(self.hook.base.split("/api/")[0])
+        self.addCleanup(server.shutdown)
+        self.addCleanup(server.server_close)
+        r = self.wake("coordinator", "hi", env={"WAKE_SOURCE": "bot:engineer", "WAKE_API_BASE": base})
+        self.assertNotEqual(r.returncode, 0, r.stdout)
+        self.assertIn("redirect", r.stderr)
+        self.assertEqual(self.hook.requests, [], "the webhook redirect was followed")
 
     def test_a_refused_sender_token_does_not_blame_the_webhook_key(self):
         """A 401 can refuse the sender identity rather than the key, and rotating the key would
@@ -1627,6 +1642,118 @@ class ApiThreadReplyTests(WakeTestCase):
         self.assertIn("--chatty: the API reply is loud already", r.stdout)
         self.assertEqual(len(self.api.requests), 1, "the answer was not posted")
 
+    def test_a_reply_token_alone_still_takes_the_sender_proof(self):
+        """The proof is about the bot, not the credential: with only the thread's reply token
+        carried (no agent token), a valid proof still travels with the reply (#582)."""
+        env = self.api_env(token=None)
+        env["WAKE_REPLY_TOKEN"] = "thread-token-abc"
+        env["WAKE_SENDER_BOT_ID"] = "bot-engineer-0002"
+        env["WAKE_SENDER_TOKEN"] = "sender-token-abc"
+        r = self.wake("--reply", self.UUID, "the answer", env=env)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        [req] = self.api.requests
+        headers = {k.lower(): v for k, v in req["headers"].items()}
+        self.assertEqual(headers["x-wake-reply-token"], "thread-token-abc")
+        self.assertEqual(headers["x-wake-sender"], "bot-engineer-0002:sender-token-abc")
+        self.assertNotIn("authorization", headers)
+
+    def test_an_invalid_sender_proof_sends_no_header_and_warns_without_the_value(self):
+        """Rakazo would drop a proof that is not <botId>:<token> with a 1-64 character bot id, a
+        non-empty token and no whitespace: the CLI sends none, says so once, and never prints
+        the value it refused."""
+        cases = {
+            "bot id over 64 characters": ("b" * 65, "sender-token-abc"),
+            "empty token": ("bot-engineer-0002", ""),
+            "token with a space": ("bot-engineer-0002", "sender token"),
+            "token with a line break": ("bot-engineer-0002", "sender-token\nabc"),
+        }
+        warning = "WAKE_SENDER_BOT_ID/WAKE_SENDER_TOKEN did not form a valid X-Wake-Sender value, so the reply carries no proof"
+        for label, (bot_id, token) in cases.items():
+            with self.subTest(label):
+                self.api.requests.clear()
+                env = self.api_env()
+                env["WAKE_SENDER_BOT_ID"] = bot_id
+                env["WAKE_SENDER_TOKEN"] = token
+                r = self.wake("--reply", self.UUID, "the answer", env=env)
+                self.assertEqual(r.returncode, 0, r.stderr)
+                [req] = self.api.requests
+                self.assertNotIn("X-Wake-Sender", req["headers"])
+                self.assertEqual(r.stderr.count("did not form a valid X-Wake-Sender value"), 1, r.stderr)
+                self.assertIn(warning, r.stderr)
+                if token:  # an empty token is in every string; the check only means something for a value
+                    self.assertNotIn(token, r.stdout + r.stderr)
+                self.assertNotIn(bot_id, r.stdout + r.stderr)
+
+    def test_a_token_with_a_line_break_is_filtered_not_sent(self):
+        """A sender token with an embedded newline must not reach a header; the reply goes out
+        without a proof and the token appears in no output."""
+        env = self.api_env()
+        env["WAKE_SENDER_BOT_ID"] = "bot-engineer-0002"
+        env["WAKE_SENDER_TOKEN"] = "sender-token-abc\ndef"
+        r = self.wake("--reply", self.UUID, "the answer", env=env)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        [req] = self.api.requests
+        self.assertNotIn("X-Wake-Sender", req["headers"])
+        self.assertNotIn("sender-token-abc", r.stdout + r.stderr)
+
+    def test_a_credential_that_urllib_refuses_exits_1_without_echoing_it(self):
+        """urllib raises ValueError, and its text repeats the header value, for a line break in a
+        header. The agent token here reaches the request (it is stripped only at the ends), and
+        the valid sender proof is sent alongside it. The CLI must exit 1, the request must never
+        leave, and neither credential may appear in the output."""
+        env = self.api_env(token="bob\nagent-token-xyz")
+        env["WAKE_SENDER_BOT_ID"] = "bot-engineer-0002"
+        env["WAKE_SENDER_TOKEN"] = "sender-token-abc"
+        r = self.wake("--reply", self.UUID, "the answer", env=env)
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertEqual(self.api.requests, [], "a request with an unsendable header left the CLI")
+        self.assertIn("WAKE_AGENT_TOKEN", r.stderr)
+        self.assertIn("WAKE_SENDER_TOKEN", r.stderr)
+        for secret in ("agent-token-xyz", "sender-token-abc", "Invalid header value"):
+            self.assertNotIn(secret, r.stdout + r.stderr)
+        self.assertNotIn("Traceback", r.stderr)
+
+    def test_a_stored_reply_that_did_not_ring_is_reported(self):
+        """201 with an undelivered ring: the reply is stored, exit stays 0, the second line says
+        who was not woken and why, and the audit row carries the same fact."""
+        self.api.report[self.UUID] = {
+            "enabled": True,
+            "deliveries": [{"agent": "bob", "delivered": False, "reason": "no_routine", "attempts": 1}],
+        }
+        r = self.wake("--reply", self.UUID, "the answer", env=self.api_env())
+        self.assertEqual(r.returncode, 0, r.stderr)
+        lines = r.stdout.splitlines()
+        self.assertEqual(lines[1], "note: the API stored the reply but did not wake bob (no_routine): no run started")
+        [row] = self.audit()
+        self.assertEqual(row["cmd"], "reply")
+        self.assertEqual(row["undelivered"], [{"agent": "bob", "reason": "no_routine"}])
+
+    def test_a_stored_reply_that_rang_prints_no_note(self):
+        self.api.report[self.UUID] = {
+            "enabled": True,
+            "deliveries": [{"agent": "bob", "delivered": True, "reason": None, "attempts": 1}],
+        }
+        r = self.wake("--reply", self.UUID, "the answer", env=self.api_env())
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertNotIn("note:", r.stdout)
+        [row] = self.audit()
+        self.assertNotIn("undelivered", row)
+
+    def test_a_redirect_from_the_api_is_refused_and_not_followed(self):
+        """urllib would re-send the bearer and the sender proof to the redirect target. The CLI
+        answers the 3xx as an error, and the target server receives nothing."""
+        base, server = redirecting_server(self.api.base)
+        self.addCleanup(server.shutdown)
+        self.addCleanup(server.server_close)
+        env = self.api_env(base=base)
+        env["WAKE_SENDER_BOT_ID"] = "bot-engineer-0002"
+        env["WAKE_SENDER_TOKEN"] = "sender-token-abc"
+        r = self.wake("--reply", self.UUID, "the answer", env=env)
+        self.assertNotEqual(r.returncode, 0, r.stdout)
+        self.assertIn("the wake API answered a redirect, which is not an answer: check WAKE_API", r.stderr)
+        self.assertEqual(self.api.requests, [], "the redirect was followed")
+        self.assertNotIn("bob-agent-token", r.stdout + r.stderr)
+
     def test_reply_surfaces_the_api_refusal(self):
         """The route refuses the asker of an ask; the CLI repeats that instead of inventing a store error."""
         self.api.status[self.UUID] = 409
@@ -1635,6 +1762,27 @@ class ApiThreadReplyTests(WakeTestCase):
         self.assertEqual(r.returncode, 1)
         self.assertIn("409", r.stderr)
         self.assertIn("the asker cannot answer its own ask", r.stderr)
+
+
+def redirecting_server(origin):
+    """A local server that answers every request with a 302 to the same path on `origin`."""
+
+    class Handler(BaseHTTPRequestHandler):
+        def _redirect(self):
+            self.rfile.read(int(self.headers.get("Content-Length", 0)))
+            self.send_response(302)
+            self.send_header("Location", origin + self.path)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
+        do_GET = do_POST = _redirect
+
+        def log_message(self, *args):
+            pass
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    return f"http://127.0.0.1:{server.server_address[1]}", server
 
 
 class SilentDeliveryTests(WakeTestCase):
