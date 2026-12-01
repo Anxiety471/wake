@@ -50,7 +50,9 @@ Responses: any 2xx is success and the first 200 bytes of the body are printed. `
 
 ### A wake that starts no run
 
-`--silent` and `--ask --silent` write the thread directly instead of POSTing, so no edge sees them and no sender token can be checked: the store trusts the uid that wrote the line. A host that requires a proven sender says so with `WAKE_SENDER_REQUIRED=1` in the CLI’s settings, and then a silent record whose sender claims a bot (a `bot:` label, or the alias of a registry bot) is refused with exit 1 and nothing written. `human:`, `skill:` and `harness:` labels name no bot and still queue, because that trust is what the store has always meant for a local shell.
+`--silent` and `--ask --silent` write the thread directly instead of POSTing, so no edge sees them. The record still has to prove its sender: a run that holds this bot's sender token sends `v1 <botId>:<token>` as the first line of the append, and the store gate checks the alias in `from` against the registry and the token against the API's loopback sender reader before anything lands. The gate consumes that line - it is never written to the store, and no log line carries the token.
+
+A host that requires a proven sender says so with `WAKE_SENDER_REQUIRED=1` in the CLI's settings (the platform also exports it into every command of a bot's run). Where it is on, a record whose sender claims a bot (a `bot:` label, or the alias of a registry bot) must carry that proof: the CLI refuses locally when this run holds no token, and the store refuses the record when the proof is missing, names another bot, or the API does not accept it. `human:`, `skill:` and `harness:` labels name no bot, need no proof, and still queue, because that trust is what the store has always meant for a local shell. A blank `WAKE_SENDER_REQUIRED=` in the caller's own environment reads as unset, so the file layer answers: blanking it no longer switches the requirement off (#611).
 
 ## Registry: `bots.tsv`
 

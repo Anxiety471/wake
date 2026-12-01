@@ -187,8 +187,9 @@ wake --ask engineer "..." --no-send                        # record the thread o
 ```
 
 A `--no-send` run still appends the thread to the shared store, so on a host with
-`WAKE_SENDER_REQUIRED=1` a `bot:` label is refused there exactly as it is for `--silent`: that
-record could not prove who wrote it. Human, skill and harness labels are unaffected.
+`WAKE_SENDER_REQUIRED=1` a `bot:` label carries this run's sender proof exactly as `--silent`
+does, and is refused when this run holds no token or the proof does not stand. Human, skill and
+harness labels need no proof and are unaffected.
 
 The tone follows the sender: a bot or skill wake carries `silent: true` in the payload plus one bracketed
 sentence at the end of `detail` asking the receiver to post no chat output and answer in the thread store,
@@ -283,6 +284,15 @@ in the recipient's chat. The cost is latency - the message waits for that bot's 
 finds it with `wake --pending` (threads addressed to me, no reply yet). It needs no webhook key,
 and it takes one target bot: `--all`, `--update` and `--ping` are refused with it, because a
 bulk silent send is a queue nobody reads.
+
+A silent record has to prove its sender. The gate that fronts the store refuses a record whose
+`from` claims a bot unless the append carries `v1 <botId>:<token>` on its first line: it
+resolves the alias in `from` through `bots.tsv`, requires the proof to name that same bot, and
+asks the API's loopback sender reader whether the token is that bot's. The proof is a route of its
+own, so a gate that predates it refuses the call instead of appending the proof, and the token
+never reaches the store. Blanking `WAKE_SENDER_REQUIRED` no longer helps a caller: an empty value
+reads as unset, so the file layer decides, and the gate refuses the unproven record either way
+([#611](https://github.com/Anxiety471/wake/issues/611)).
 
 Use a loud wake when the bot must act now, and accept that its run may post a line in its chat.
 The answer leg matters as much as the ask. `--reply` writes the store, then notifies the asker,

@@ -280,19 +280,34 @@ def _host_run(cmd, data=None):
     return subprocess.run([HOSTOPS, cmd], input=data, capture_output=True, text=True)
 
 
+#: What a refused proven append adds: the store gate has to know the route, or the call is one it
+#: must refuse rather than an append it might perform unproven.
+PROVEN_HINT = " (this host's gate does not know the proven-append route: install the gate that ships with this wake)"
+
+
 def thread_append(tid, rec):
+    proof = store_sender_proof(rec.get("from"))
     line = json.dumps(rec, ensure_ascii=False) + "\n"
     path = q(f"{THREADS}/{tid}.jsonl")
-    # The thread store is provisioned once on the host (root:wake 3770: setgid + sticky, so
-    # only a file's owner may unlink it) and wake never changes its mode: re-applying 1777
-    # on every append is what kept the store world-writable.
-    cmd = (
-        f"mkdir -p {q(THREADS)} 2>/dev/null || sudo mkdir -p {q(THREADS)}; "
-        f"if [ -e {path} ]; then dd of={path} oflag=append conv=notrunc,nocreat status=none; "
-        f"else cat >> {path}; fi"
-    )
+    proven = bool(proof) and in_container()
+    if proven:
+        # A proven append is a route of its own, so a gate that predates it refuses the whole call
+        # instead of appending the proof, and the token can never become a record (#611). The proof
+        # travels on stdin beside the record, never in argv where a process listing would show it.
+        cmd = f"wake-proven-append {path}"
+        data = "v1 " + proof + "\n" + line
+    else:
+        # The thread store is provisioned once on the host (root:wake 3770: setgid + sticky, so
+        # only a file's owner may unlink it) and wake never changes its mode: re-applying 1777
+        # on every append is what kept the store world-writable.
+        cmd = (
+            f"mkdir -p {q(THREADS)} 2>/dev/null || sudo mkdir -p {q(THREADS)}; "
+            f"if [ -e {path} ]; then dd of={path} oflag=append conv=notrunc,nocreat status=none; "
+            f"else cat >> {path}; fi"
+        )
+        data = line
     try:
-        r = _host_run(cmd, line)
+        r = _host_run(cmd, data)
     except OSError as e:
         sys.exit(f"cannot write thread {tid}: {e}")
     if r.returncode != 0:
@@ -301,6 +316,7 @@ def thread_append(tid, rec):
             + tid
             + ": "
             + (r.stderr or r.stdout).strip()[-200:]
+            + (PROVEN_HINT if proven else "")
             + f" (the store {THREADS} must exist and be writable by this user: root:wake 3770, setgid + sticky)"
         )
 
@@ -943,25 +959,75 @@ def send(b, source, event, level, detail, ref, force=False, quiet=False, silent=
         sys.exit(f"cannot reach {BASE}: {e.reason}")
 
 
+#: WAKE_SENDER_REQUIRED values that arm the proof requirement.
+SENDER_REQUIRED_ON = ("1", "true", "yes", "on")
+
+
+def sender_required():
+    """True where this host says a record that names a bot must prove it (#499)."""
+    return str(CFG.get("WAKE_SENDER_REQUIRED") or "").strip().lower() in SENDER_REQUIRED_ON
+
+
+def own_sender_proof():
+    """This run's proof of its own bot identity, '<botId>:<token>', or "" when it holds none.
+
+    The platform exports both beside each other for every command, so a half-set pair is no proof.
+    Only ever handed to the store gate or the API, never printed: the context line says whether a
+    token is set, not what it is (#456).
+    """
+    bot_id = (CFG.get("WAKE_SENDER_BOT_ID") or "").strip()
+    token = (CFG.get("WAKE_SENDER_TOKEN") or "").strip()
+    return bot_id + ":" + token if bot_id and token else ""
+
+
+def claims_bot(source):
+    """True when this sender label names a bot: a registered alias, or any bot: label."""
+    if (source or "").lower().startswith("bot:"):
+        return True
+    return os.path.exists(REGISTRY) and any("bot:" + x["alias"] == source for x in load())
+
+
+def store_sender_proof(source):
+    """The proof a direct store append must carry for this source, or "" when it needs none.
+
+    A silent wake writes the shared store directly, so nothing on the HTTP edge resolves a sender
+    token: on a host where the fleet requires a proven sender, a record that names a bot carries
+    the run's own proof and the store gate checks it (#499, #611). A label that names no bot needs
+    none. Where the host does not say senders must be proven this keeps today's unproven append,
+    and the gate still decides what may land.
+    """
+    if not claims_bot(source) or not sender_required():
+        return ""
+    proof = own_sender_proof()
+    if not proof:
+        sys.exit(
+            f"{source} names a bot, and this host requires a proven sender (WAKE_SENDER_REQUIRED=1),"
+            f" but this run holds no WAKE_SENDER_TOKEN to prove it: the store refuses a record that"
+            f" names a bot when nothing stands for it. Run this from the bot's own run, or send it"
+            f" as a wake (the HTTP path carries the proof in a header)."
+        )
+    return proof
+
+
 def silent_sender_refusal(source):
     """Why this host must not write a silent record for this sender, or None.
 
-    A silent wake appends to the shared thread store instead of POSTing, so no edge resolves
-    X-Wake-Sender and no token can be checked: the store trusts the uid that wrote the line. On a
-    host where the fleet requires a proven sender that trust is not the policy, and a record that
-    looks like a bot's would be an identity nothing verified (#499). Human, skill and harness
-    labels claim no bot, so they are unaffected.
+    A silent wake appends to the shared thread store instead of POSTing, so the record proves the
+    bot only when this run can attach the proof the store gate checks. On a host where the fleet
+    requires a proven sender, a label that names a bot with no token in this run is refused before
+    the write: it would be an identity nothing verified (#499). With a token the record is proven
+    end to end and goes through, so silence stays usable. Human, skill and harness labels claim no
+    bot and are unaffected.
     """
-    if str(CFG.get("WAKE_SENDER_REQUIRED") or "").strip().lower() not in ("1", "true", "yes", "on"):
+    if not claims_bot(source) or not sender_required():
         return None
-    named = os.path.exists(REGISTRY) and any("bot:" + x["alias"] == source for x in load())
-    if not named and not (source or "").lower().startswith("bot:"):
+    if own_sender_proof():
         return None
     return (
-        f"{source} would queue silently as a bot identity, and a silent wake writes the shared thread"
-        f" store directly: nothing resolves its sender token, so the record cannot be proof of who"
-        f" wrote it. WAKE_SENDER_REQUIRED=1 is set for this host. Send it as a wake (the HTTP path"
-        f" checks the token), or clear WAKE_SENDER_REQUIRED where trust in the local uid is the rule."
+        f"{source} would queue silently as a bot identity, and this run holds no sender token:"
+        f" nothing would prove who wrote the record. WAKE_SENDER_REQUIRED=1 is set for this host."
+        f" Run this from the bot's own run, or send it as a wake (the HTTP path carries the proof"
+        f" in a header)."
     )
 
 
@@ -1420,11 +1486,6 @@ def reply(tid, text, source, notify, force, silent=False, notify_explicit=False,
     # which is the whole cost --silent was chosen to avoid (#242).
     if head.get("silent") is True and not notify_explicit:
         silent = True
-    if silent and silent_sender_refusal(source):
-        # The notification would be a stored record claiming this bot wrote it, and on a host that
-        # requires a proven sender that record cannot be proof. The reply is still recorded; it
-        # simply does not ring or queue, which is what --no-ring already offers (#499).
-        silent, no_ring = False, True
     mine_inbox = os.environ.get("WAKE_INBOX", "")
     is_target = bool(reply_to) and source == reply_to
     # A label is not proof: --source is free text, so any bot can claim human:joshua. The owner's own

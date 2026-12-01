@@ -40,6 +40,12 @@ HELPERS = (
     "store_dir_unreadable",
     "store_dir_unreadable_plain",
     "entry_name",
+    # The sender proof a direct store append carries (#611): the proven route is a shape of its
+    # own, so an install must check it against the gate like every other command.
+    "store_sender_proof",
+    "own_sender_proof",
+    "claims_bot",
+    "sender_required",
 )
 
 USAGE = """usage: wake-shape-check FILE [GATE]
@@ -128,6 +134,8 @@ def namespace(commands, state):
         "q": shlex.quote,
         "_host_run": host_run,
         "in_container": lambda: False,
+        "SENDER_REQUIRED_ON": ("1", "true", "yes", "on"),
+        "load": lambda: [],
         "bridge_failed": lambda r: r.returncode != 0 and bool((getattr(r, "stderr", "") or "").strip()),
         "subprocess": Sub(),
         "json": json,
@@ -197,6 +205,23 @@ def main(argv):
             scope[name](*calls[name])
         except Exception as exc:  # noqa: BLE001 - a builder that dies on stubs is a finding
             broken.append((name, f"{type(exc).__name__}: {exc}"))
+
+    # The proven append: a bot record with this run's sender token, where the host requires one.
+    # A gate that has not been taught the route must be seen refusing it here, not at the first
+    # silent send after an install (#611).
+    if "thread_append" in scope:
+        scope["CFG"].update(
+            {
+                "WAKE_SENDER_REQUIRED": "1",
+                "WAKE_SENDER_BOT_ID": "bot-probe-0001",
+                "WAKE_SENDER_TOKEN": "shape-check-token",
+            }
+        )
+        scope["in_container"] = lambda: True
+        try:
+            scope["thread_append"]("11111111-2222-3333", {"from": "bot:probe", "event": "test", "detail": "x"})
+        except Exception as exc:  # noqa: BLE001 - a builder that dies on stubs is a finding
+            broken.append(("thread_append", f"{type(exc).__name__}: {exc}"))
 
     allowed = refused = 0
     for command in commands:

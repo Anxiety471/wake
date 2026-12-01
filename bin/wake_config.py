@@ -4,7 +4,9 @@ Every setting is read from the environment first, then from a KEY=VALUE file
 ($WAKE_CONFIG, default $WAKE_CONFIG_DIR/config.env, default ~/.config/wake/config.env), then
 from the host site file ($WAKE_SYSTEM_CONFIG, default /etc/wake/config.env; an empty value
 switches that layer off),
-then falls back to the default below. An empty value in the environment counts as set.
+then falls back to the default below. An empty value in the environment counts as set, except
+in the keys listed in BLANK_FALLS_THROUGH: a blank one there reads as unset, so a caller
+cannot switch a policy flag off by clearing it (#611).
 """
 
 import os
@@ -46,6 +48,13 @@ DEFAULTS = {
     # sender token, so this is what tells the CLI that such a record may not claim a bot (#499).
     "WAKE_SENDER_REQUIRED": "",
 }
+
+
+#: Settings where an empty value in the environment means unset, not "set to empty". A policy flag
+#: a caller can blank is a flag a caller can switch off, so a blank one reads the file layer like
+#: an unset one (#611). Every other key keeps the older rule, which is what lets a test run turn
+#: WAKE_SYSTEM_CONFIG off with a bare "".
+BLANK_FALLS_THROUGH = ("WAKE_SENDER_REQUIRED",)
 
 
 def config_dir(environ=None):
@@ -95,7 +104,7 @@ def load(environ=None):
             continue
 
     def get(k, default):
-        if k in env:
+        if k in env and not (k in BLANK_FALLS_THROUGH and not env[k].strip()):
             return env[k]
         return filevals.get(k, default)
 
