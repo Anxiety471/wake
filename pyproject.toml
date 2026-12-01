@@ -13,6 +13,7 @@ extend-include = [
     "bin/ops/wake-deploy",
     "bin/ops/wake-host-deploy",
     "bin/ops/wake-shape-check",
+    "deploy/gate/rakazo-wake-gate.v12",
 ]
 
 [tool.ruff.lint]

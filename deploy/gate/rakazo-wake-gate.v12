@@ -1,0 +1,767 @@
+#!/usr/bin/python3
+# desc: SSH forced-command gate for bot containers that need the wake thread/inbox store.
+# Installed as command="/usr/local/bin/rakazo-wake-gate" in that bot's authorized_keys line.
+# Allow-list only: the exact command strings wake / wake-inbox-io actually send, matched
+# literally, then performed natively in Python -- no shell, so nothing after the matched
+# shape can execute. Thread append is the one route whose prologue moves between wake
+# versions (it only mkdirs/chmods the store, and this gate never executes it): the append
+# tail is matched exactly and the prologue must be one of the known mkdir/chmod statements.
+# A record whose 'from' or 'owner' claims a bot label must prove it; a label is read the same way
+# everywhere here (NFKC, stripped, 'bot:' case-insensitive, alias case-insensitive; #611). The plain
+# append route refuses one, and the proven route (wake-proven-append <thread>.jsonl, stdin = one
+# 'v1 <botId>:<token>' line and then the records) checks the proof against the host registry and
+# the API's sender reader before anything lands. The proof line is consumed here and never written to
+# the store, and no audit line ever carries it: the detail names the bot id, never the token (#611).
+# Every open is O_NOFOLLOW | O_NONBLOCK and judged by fstat on the fd
+# (regular file, one link): a planted symlink cannot redirect a write into authorized_keys or
+# a bot key, a planted FIFO cannot block the gate, and a hardlink cannot aim an op at a file
+# outside the store. Appends are size-capped, reads never chmod, and every accept/refuse is
+# logged to syslog as wake-gate with the op label and token only (never payload bytes).
+import errno
+import json
+import os
+import re
+import stat
+import sys
+import syslog
+import time
+import unicodedata
+import urllib.error
+import urllib.request
+
+THREADS = "/var/lib/rakazo-wake/threads"
+INBOX = "/var/lib/rakazo-wake/inbox"
+ACTIVE = INBOX + "/active"
+
+TOK = r"[A-Za-z0-9_][A-Za-z0-9._-]{0,63}"  # no slash, no leading dot, no space, no metachar
+PID = r"[0-9]{1,9}"
+
+#: The host copy of the registry (alias, bot id, ...). The gate resolves the alias a record claims
+#: to a bot id here, so a proof minted for one bot cannot stand for another.
+REGISTRY = "/var/lib/rakazo-wake/bots.tsv"
+#: The API's loopback reader for sender secrets. The API is the only holder of the decryption key,
+#: so the gate asks it rather than growing a second secret store (#611).
+SENDER_VERIFY = "http://127.0.0.1:3100/internal/wake-sender"
+SENDER_TIMEOUT = 3.0
+PROOF_MARK = "v1 "
+BOT_MARK = "bot:"
+
+MAX_WRITE = 256 * 1024  # bytes per append
+MAX_FILE = 8 * 1024 * 1024  # refuse to grow a store file past this
+MAX_READ = 4 * 1024 * 1024  # bytes returned per read
+MAX_STORE_READ = 16 * 1024 * 1024  # bytes returned by the one store-wide read (#165)
+PRUNE_MIN = 1440  # wake-inbox-io register: drop markers older than this
+
+_warned_world_writable = False
+
+
+class Refuse(Exception):
+    """Command shape matched but the operation is unsafe; nothing was done."""
+
+
+# ---------- exact command shapes (verified against the real builders in the selftest) ----------
+ROUTES = [
+    # wake.thread_append is matched by match_thread_append() below, not by a literal: its
+    # prologue changed once already and is about to change again with the store hardening.
+    ("thread read", "cat {T}/{K}.jsonl 2>/dev/null"),
+    ("thread list", "ls {T} 2>/dev/null"),
+    # wake.store_dir_unreadable: the empty answer's confirmation (#186). `-F` appends each
+    # entry's type mark, so a `*.jsonl` directory, symlink, fifo or socket is no longer read
+    # as a thread file the store read should have returned. The handler runs no shell: it
+    # lists the store and appends the same mark `ls -F` would, from lstat.
+    ("thread list marked", "ls -F {T} 2>/dev/null"),
+    # wake --inbox in one call (#165). One fixed literal with no placeholders: h_thread_store()
+    # answers it natively. The marker line is the same text the ungated shell loop prints, so
+    # the client parses one format whether or not a gate sits in front of the store. The
+    # `@@wake-fail` printf is the same text too: the ungated loop prints it after a file it
+    # could not read, the client turns it into "cannot read the thread store", and
+    # h_thread_store never prints it because a read that fails raises before anything is sent.
+    (
+        "thread store read",
+        'for f in {T}/*.jsonl; do [ -f "$f" ] || continue; '
+        "printf '\\n@@wake-file %s\\n' \"${f##*/}\"; "
+        'cat "$f" || printf \'\\n@@wake-fail %s\\n\' "${f##*/}"; done 2>/dev/null',
+    ),
+    # wake.thread_append with a sender proof (#611). A gate that predates this route refuses the
+    # whole call as "not a wake-store op", so a newer client can never append its proof bytes.
+    ("thread append proven", "wake-proven-append {T}/{K}.jsonl"),
+    # wake.inbox_live
+    ("inbox active list", "ls -t {A}/*.json 2>/dev/null | head -10"),
+    ("inbox active read", "cat {A}/{K}.json"),
+    ("inbox active read", "cat {A}/{K}.json 2>/dev/null"),
+    ("inbox pid test", "test -d /proc/{P}"),
+    # wake.inbox_push
+    ("inbox append", "mkdir -p {I} 2>/dev/null; touch {I}/{K}; cat >> {I}/{K}"),
+    # wake-inbox-io register. Two tails while the fleet moves: a v6-era client still sends
+    # `chmod 666` and is harmless here, because the gate never runs this text and creates both
+    # files at 660 itself. Clients from issue #89 send `chmod 660`. Drop the 666 route in a
+    # later gate once every host and home copy has been refreshed.
+    (
+        "inbox register",
+        "mkdir -p {A} 2>/dev/null; find {A} -name '*.json' -mmin +1440 -delete 2>/dev/null; "
+        "touch {I}/{K}.jsonl {A}/{K}.json; chmod 666 {I}/{K}.jsonl {A}/{K}.json 2>/dev/null",
+    ),
+    (
+        "inbox register",
+        "mkdir -p {A} 2>/dev/null; find {A} -name '*.json' -mmin +1440 -delete 2>/dev/null; "
+        "touch {I}/{K}.jsonl {A}/{K}.json; chmod 660 {I}/{K}.jsonl {A}/{K}.json 2>/dev/null",
+    ),
+    # wake-inbox-io beat / wake marker write
+    ("inbox marker write", "cat > {A}/{K}.json"),
+    # wake-inbox-io read (absolute inbox path handed back earlier)
+    ("inbox read", "cat {I}/{K}.jsonl 2>/dev/null"),
+]
+
+_TEMPLATES = [
+    (label, tpl.replace("{T}", THREADS).replace("{A}", ACTIVE).replace("{I}", INBOX)) for label, tpl in ROUTES
+]
+
+# Thread-append prologues seen from wake so far. The gate never runs any of this text -- it
+# only appends stdin to <THREADS>/<K>.jsonl -- so a prologue can grant nothing; the list exists
+# so an arbitrary command that happens to end in an append tail is still refused.
+_APPEND_PROLOGUE = (
+    "mkdir -p {T} 2>/dev/null",
+    "mkdir -p {T}",
+    "sudo mkdir -p {T}",
+    "chmod 1777 {T}",
+    "sudo chmod 1777 {T}",
+    "[ -d {T} ]",
+)
+
+
+def _allow_prologue(pre, threads):
+    if "\n" in pre or "`" in pre or "$(" in pre:
+        return False
+    allowed = set(s.replace("{T}", threads) for s in _APPEND_PROLOGUE)
+    for stmt in re.split(r"&&|\|\||;|\{", pre):
+        s = stmt.replace("}", "").strip()
+        if s and s not in allowed:
+            return False
+    return True
+
+
+def _append_tail_re():
+    k = f"({TOK})"
+    p = re.escape(THREADS) + "/" + k + r"\.jsonl"
+    body = (
+        "if \\[ -e "
+        + p
+        + " \\]; then dd of="
+        + p
+        + " oflag=append conv=notrunc,nocreat status=none; else cat >> "
+        + p
+        + "(?: && chmod 666 "
+        + p
+        + ")?; fi"
+    )
+    return re.compile(body + r"\Z")
+
+
+def match_thread_append(cmd):
+    """Return ("thread append", [K]) if cmd is a known append shape, else None.
+
+    Old fleet:  sudo mkdir -p T && sudo chmod 1777 T; if [ -e T/K.jsonl ]; then dd ... fi
+    PR #4:      [ -d T ] || { mkdir -p T 2>/dev/null && chmod 1777 T; } || { sudo ... }; if ...
+    Hardened:   mkdir -p T 2>/dev/null || sudo mkdir -p T; if [ -e T/K.jsonl ]; then dd ... fi
+    The tail is exact; every prologue statement must be a known mkdir/chmod on the store.
+    """
+    i = cmd.find("if [ -e ")
+    if i < 0:
+        return None
+    m = _append_tail_re().match(cmd, i)
+    if m is None:
+        return None
+    keys = set(g for g in m.groups() if g is not None)
+    if len(keys) != 1:
+        return None
+    k = keys.pop()
+    if i and not _allow_prologue(cmd[:i], THREADS):
+        return None
+    return "thread append", [k]
+
+
+def _split(tpl):
+    parts = re.split(r"\{([KP])\}", tpl)
+    return parts[0::2], parts[1::2]
+
+
+def match(cmd):
+    """Return (label, [values]) if cmd is exactly one allow-listed shape, else None."""
+    hit = match_thread_append(cmd)
+    if hit is not None:
+        return hit
+    for label, tpl in _TEMPLATES:
+        lits, names = _split(tpl)
+        if not cmd.startswith(lits[0]):
+            continue
+        pos, vals, ok = len(lits[0]), [], True
+        for name, lit in zip(names, lits[1:]):
+            if lit:
+                j = cmd.find(lit, pos)
+                if j < 0:
+                    ok = False
+                    break
+                gap = cmd[pos:j]
+                pos = j + len(lit)
+            else:
+                gap = cmd[pos:]
+                pos = len(cmd)
+            if not re.fullmatch(TOK if name == "K" else PID, gap):
+                ok = False
+                break
+            vals.append(gap)
+        if ok and pos == len(cmd):
+            return label, vals
+    return None
+
+
+# ---------- small, shell-free file operations ----------
+def _lstat(path):
+    try:
+        return os.lstat(path)
+    except FileNotFoundError:
+        return None
+
+
+def _no_symlink(path, st):
+    if st is not None and stat.S_ISLNK(st.st_mode):
+        raise Refuse("refusing symlink: " + os.path.basename(path))
+
+
+def _check_store():
+    global _warned_world_writable
+    for d in (THREADS, INBOX, ACTIVE):
+        st = _lstat(d)
+        if st is None:
+            raise Refuse("store path missing: " + d + " (install step must create it)")
+        if stat.S_ISLNK(st.st_mode):
+            raise Refuse("store path is a symlink: " + d)
+        if not stat.S_ISDIR(st.st_mode):
+            raise Refuse("store path is not a directory: " + d)
+        if st.st_mode & 0o002 and not _warned_world_writable:
+            _warned_world_writable = True
+            _audit("warn", "store world-writable (fix pending)", d)
+        try:
+            os.scandir(d).close()
+        except OSError as e:
+            raise Refuse(f"store path cannot be listed: {d} ({e.strerror})") from e
+
+
+def _open_checked(path, flags, fix_mode=False):
+    """Open one store file with the checks that make the gate safe in a world-writable dir.
+
+    O_NOFOLLOW: a planted symlink cannot redirect the op.
+    O_NONBLOCK: a planted FIFO cannot block the gate (O_WRONLY on a readerless FIFO fails
+    ENXIO instead of sleeping forever); harmless on a regular file.
+    fstat on the fd, never on the path alone: regular file, and st_nlink == 1 -- a hardlink
+    would let the op append into, truncate or read a file outside the store.
+    fchmod only when this call created the file: a read must never mutate the store.
+    """
+    try:
+        fd = os.open(path, flags | os.O_NOFOLLOW | os.O_NONBLOCK, 0o660)
+    except OSError as e:
+        if e.errno == errno.ELOOP:
+            raise Refuse("refusing symlink: " + os.path.basename(path)) from e
+        if e.errno == errno.ENXIO:
+            raise Refuse("refusing FIFO/socket: " + os.path.basename(path)) from e
+        raise
+    try:
+        fst = os.fstat(fd)
+        if not stat.S_ISREG(fst.st_mode):
+            raise Refuse("refusing non-regular file: " + os.path.basename(path))
+        if fst.st_nlink > 1:
+            raise Refuse("refusing hardlinked file: " + os.path.basename(path))
+        if fix_mode:
+            try:
+                os.fchmod(fd, 0o660)  # new file only: group wake, no world bit
+            except OSError:
+                pass
+        return fd
+    except BaseException:
+        os.close(fd)
+        raise
+
+
+def read_bytes(path):
+    st = _lstat(path)
+    if st is None:
+        return b""
+    _no_symlink(path, st)
+    fd = _open_checked(path, os.O_RDONLY)
+    with os.fdopen(fd, "rb") as f:
+        return f.read(MAX_READ)
+
+
+def _write_all(fd, data):
+    """os.write may be short (signals, big buffers, a full pipe): write until done."""
+    mv = memoryview(data)
+    while len(mv):
+        n = os.write(fd, mv)
+        if n <= 0:
+            raise OSError(errno.EIO, "short write")
+        mv = mv[n:]
+
+
+def _open_append(path, st):
+    """O_CREAT only when this call creates the file.
+
+    fs.protected_regular=2 refuses an O_CREAT open in a sticky, group-writable directory
+    when the file belongs to neither the caller nor the directory's owner, and the store is
+    exactly that shape (3770 root:wake). A thread file a host-side client created as another
+    user was therefore un-appendable: reads answered, every append returned EACCES and the
+    message was lost. An existing file needs no O_CREAT; a file that vanished between lstat
+    and open gets one retry with it.
+    """
+    try:
+        return _open_checked(
+            path, os.O_WRONLY | os.O_APPEND | (0 if st is not None else os.O_CREAT), fix_mode=st is None
+        )
+    except FileNotFoundError:
+        return _open_checked(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, fix_mode=True)
+
+
+def append_bytes(path, data):
+    if len(data) > MAX_WRITE:
+        raise Refuse(f"append larger than {MAX_WRITE} bytes")
+    st = _lstat(path)
+    _no_symlink(path, st)
+    if st is not None and stat.S_ISREG(st.st_mode) and st.st_size + len(data) > MAX_FILE:
+        raise Refuse(f"file would exceed {MAX_FILE} bytes: {os.path.basename(path)}")
+    fd = _open_append(path, st)
+    try:
+        _write_all(fd, data)
+    finally:
+        os.close(fd)
+
+
+def write_bytes(path, data, truncate):
+    if len(data) > MAX_WRITE:
+        raise Refuse(f"write larger than {MAX_WRITE} bytes")
+    st = _lstat(path)
+    _no_symlink(path, st)
+    # Deliberately no O_TRUNC: the fd is checked (regular, one link) first and the file is
+    # truncated with ftruncate afterwards. O_TRUNC would destroy a hardlinked victim on open.
+    flags = os.O_WRONLY | (0 if st is not None else os.O_CREAT)
+    try:
+        fd = _open_checked(path, flags, fix_mode=st is None)
+    except FileNotFoundError:
+        fd = _open_checked(path, os.O_WRONLY | os.O_CREAT, fix_mode=True)
+    try:
+        if truncate:
+            os.ftruncate(fd, 0)
+        _write_all(fd, data)
+    finally:
+        os.close(fd)
+
+
+def list_dir(path):
+    try:
+        return sorted(os.listdir(path))
+    except FileNotFoundError:
+        return []
+
+
+def list_active():
+    out = []
+    try:
+        with os.scandir(ACTIVE) as it:
+            for e in it:
+                if not e.name.endswith(".json"):
+                    continue
+                try:
+                    st = e.stat(follow_symlinks=False)
+                except OSError:
+                    continue
+                if stat.S_ISREG(st.st_mode):
+                    out.append((st.st_mtime, os.path.join(ACTIVE, e.name)))
+    except FileNotFoundError:
+        return []
+    out.sort(key=lambda x: x[0], reverse=True)
+    return [p for _, p in out[:10]]
+
+
+def prune_active():
+    cutoff = time.time() - PRUNE_MIN * 60
+    try:
+        with os.scandir(ACTIVE) as it:
+            for e in it:
+                if not e.name.endswith(".json"):
+                    continue
+                try:
+                    st = e.stat(follow_symlinks=False)
+                except OSError:
+                    continue
+                if stat.S_ISREG(st.st_mode) and st.st_mtime < cutoff:
+                    try:
+                        os.unlink(e.path)
+                    except OSError:
+                        pass
+    except FileNotFoundError:
+        pass
+
+
+def pid_registered(pid):
+    """Only answer liveness for a pid named in an active marker (wake's own use).
+    Markers go through the same lstat + O_NOFOLLOW read as every other store file:
+    with a plain open() a symlinked marker registered any pid, so `test -d /proc/<pid>`
+    answered for a pid nobody registered and read a file outside the store as this user."""
+    try:
+        with os.scandir(ACTIVE) as it:
+            for e in it:
+                if not e.name.endswith(".json"):
+                    continue
+                try:
+                    raw = read_bytes(e.path)
+                except Refuse:
+                    _audit("warn", "marker symlink ignored", e.name)
+                    continue
+                except OSError:
+                    continue
+                if not raw:
+                    continue
+                try:
+                    rec = json.loads(raw)
+                except Exception:
+                    continue
+                if str(rec.get("pid")) == pid:
+                    return True
+    except FileNotFoundError:
+        pass
+    return False
+
+
+# ---------- handlers ----------
+def _records(data):
+    """Every JSON record in an append payload, or None when a line is not a JSON object.
+
+    The whole payload is read, not just the first line: a second line that claims a bot would
+    otherwise land unproven behind a first line that needed no proof (#611).
+    """
+    recs = []
+    for raw in data.split(b"\n"):
+        if not raw.strip():
+            continue
+        try:
+            rec = json.loads(raw.decode("utf-8"))
+        except (UnicodeDecodeError, ValueError):
+            return None
+        if not isinstance(rec, dict):
+            return None
+        recs.append(rec)
+    return recs or None
+
+
+def _bot_alias(label):
+    """The alias a label claims when it names a bot, else None (#611).
+
+    NFKC first, so a fullwidth colon or letter is the same label as its ASCII form; then strip; then
+    the 'bot:' prefix compared case-insensitively; the alias is lowercased to meet bots.tsv. Every
+    bot claim goes through here, the 'from' and the 'owner' field alike.
+    """
+    if not isinstance(label, str):
+        return None
+    value = unicodedata.normalize("NFKC", label).strip()
+    if value[: len(BOT_MARK)].lower() != BOT_MARK:
+        return None
+    return value[len(BOT_MARK) :].strip().lower()
+
+
+def _bot_claims(recs):
+    """The 'from' and 'owner' values in these records that name a bot, in order."""
+    return [r.get(field) for r in recs for field in ("from", "owner") if _bot_alias(r.get(field)) is not None]
+
+
+def _alias_bot_id(alias):
+    """The bot id the host registry gives this alias, or None: no registry, no alias, no answer.
+
+    Aliases are compared case-insensitively (NFKC and stripped on both sides); ids are exact.
+    """
+    if not alias:
+        return None
+    try:
+        with open(REGISTRY, encoding="utf-8", errors="replace") as f:
+            for line in f:
+                cols = line.rstrip("\n").split("\t")
+                if len(cols) >= 2 and _bot_alias("bot:" + cols[0]) == alias:
+                    return cols[1].strip() or None
+    except OSError:
+        return None
+    return None
+
+
+def _proof_claim(proof):
+    """(botId, token) from a proof line, or None when it is not exactly that shape.
+
+    The token is only ever compared, never logged: a malformed claim is one Refuse with no bytes.
+    """
+    if any(ch in proof for ch in "\r\n \t"):
+        return None
+    bot_id, sep, token = proof.partition(":")
+    if not sep or not bot_id or not token or len(token) > 512:
+        return None
+    if not re.fullmatch(TOK, bot_id):
+        return None
+    return bot_id, token
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    """A 3xx is a refusal, not a second request: urllib would re-send the token to where it names."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+#: The sender check never goes through an environment proxy (http_proxy would answer for the API
+#: and vouch for any token) and never follows a redirect (#611).
+_SENDER_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect)
+
+
+def _sender_verified(bot_id, token):
+    """True when the API says this token is this bot's sender secret. Any doubt is False."""
+    body = json.dumps({"botId": bot_id, "token": token}).encode()
+    req = urllib.request.Request(
+        SENDER_VERIFY,
+        data=body,
+        method="POST",
+        headers={"Content-Type": "application/json", "User-Agent": "wake-gate"},
+    )
+    try:
+        with _SENDER_OPENER.open(req, timeout=SENDER_TIMEOUT) as r:
+            if r.status != 200:
+                return False
+            answer = json.loads(r.read(4096).decode() or "{}")
+    except (urllib.error.URLError, OSError, ValueError):
+        return False
+    return isinstance(answer, dict) and answer.get("botId") == bot_id
+
+
+def h_thread_append(k, data, out):
+    recs = _records(data)
+    if recs is None:
+        raise Refuse("payload is not one JSON object per line")
+    claims = _bot_claims(recs)
+    if claims:
+        raise Refuse(
+            f"a record that claims {_logsafe(claims[0], 64)} needs a sender proof and this append carries none"
+        )
+    append_bytes(os.path.join(THREADS, k + ".jsonl"), data)
+
+
+def h_thread_append_proven(k, data, out):
+    """Append records that carry a sender proof: drop the proof line, check it, then write.
+
+    The proof binds one bot id to every bot label in the payload, and the API decides whether the
+    token is that bot's. Nothing is written unless all of it holds (#611).
+    """
+    nl = data.find(b"\n")
+    if nl < 0 or not data.startswith(PROOF_MARK.encode()):
+        raise Refuse("a proven append must start with a proof line")
+    claim = _proof_claim(data[len(PROOF_MARK) : nl].decode("ascii", "replace"))
+    if claim is None:
+        raise Refuse("malformed sender proof")
+    bot_id, token = claim
+    payload = data[nl + 1 :]
+    recs = _records(payload)
+    if recs is None:
+        raise Refuse("payload is not one JSON object per line")
+    for label in _bot_claims(recs):
+        if _alias_bot_id(_bot_alias(label)) != bot_id:
+            raise Refuse(f"a proof for {bot_id} cannot stand for {_logsafe(label, 64)}")
+    if not _sender_verified(bot_id, token):
+        raise Refuse(f"the sender proof for {bot_id} was refused")
+    append_bytes(os.path.join(THREADS, k + ".jsonl"), payload)
+
+
+def h_thread_read(k, data, out):
+    out.write(read_bytes(os.path.join(THREADS, k + ".jsonl")))
+    return 0
+
+
+def h_thread_store(k, data, out):
+    """Every thread, each behind its own marker line: one read for `wake --inbox` (#165).
+
+    The per-thread `cat` route cost one bridge call each, and a guest pays 420-519 ms a call,
+    so a 128-thread store took 51 s. Names come from list_dir and are re-checked against TOK,
+    so a planted name cannot aim a read outside the store; read_bytes keeps the symlink and
+    hardlink checks and the per-file cap. The answer is built before it is written, so a store
+    over the total cap is refused with nothing half-sent.
+    """
+    chunks = []
+    total = 0
+    for name in list_dir(THREADS):
+        if not name.endswith(".jsonl") or not re.fullmatch(TOK, name[:-6]):
+            continue
+        chunk = b"\n@@wake-file " + name.encode() + b"\n" + read_bytes(os.path.join(THREADS, name))
+        total += len(chunk)
+        if total > MAX_STORE_READ:
+            raise Refuse(f"thread store read over {MAX_STORE_READ} bytes")
+        chunks.append(chunk)
+    out.write(b"".join(chunks))
+    return 0
+
+
+def h_thread_list(k, data, out):
+    for name in list_dir(THREADS):
+        out.write((name + "\n").encode())
+    return 0
+
+
+def _type_mark(st):
+    """The one character `ls -F` appends to an entry's name, from its lstat."""
+    if stat.S_ISDIR(st.st_mode):
+        return "/"
+    if stat.S_ISLNK(st.st_mode):
+        return "@"
+    if stat.S_ISFIFO(st.st_mode):
+        return "|"
+    if stat.S_ISSOCK(st.st_mode):
+        return "="
+    if stat.S_ISREG(st.st_mode) and st.st_mode & 0o111:
+        return "*"
+    return ""
+
+
+def h_thread_list_marked(k, data, out):
+    """`ls -F <store>`: the listing with each entry's type mark (#186, #193).
+
+    The client asks for this only when the one-call store read came back empty, to tell a quiet
+    store from one it could not enter: a `*.jsonl` directory prints as `name.jsonl/` here and so
+    stops counting as a thread file the read was right to leave out. An entry this process cannot
+    stat prints bare, exactly as `ls -F` prints it, and the client takes a bare name at its word.
+    """
+    for name in list_dir(THREADS):
+        st = _lstat(os.path.join(THREADS, name))
+        out.write((name + ("" if st is None else _type_mark(st)) + "\n").encode())
+    return 0
+
+
+def h_active_list(k, data, out):
+    for p in list_active():
+        out.write((p + "\n").encode())
+    return 0
+
+
+def h_active_read(k, data, out):
+    out.write(read_bytes(os.path.join(ACTIVE, k + ".json")))
+    return 0
+
+
+def h_pid_test(p, data, out):
+    if not pid_registered(p):
+        raise Refuse("pid not named in an active marker: " + p)
+    return 0 if os.path.isdir("/proc/" + p) else 1
+
+
+def h_inbox_append(k, data, out):
+    append_bytes(os.path.join(INBOX, k), data)
+
+
+def h_register(k, data, out):
+    prune_active()
+    write_bytes(os.path.join(INBOX, k + ".jsonl"), b"", truncate=False)
+    write_bytes(os.path.join(ACTIVE, k + ".json"), b"", truncate=False)
+
+
+def h_marker_write(k, data, out):
+    if not data.strip():
+        raise Refuse("empty marker")
+    write_bytes(os.path.join(ACTIVE, k + ".json"), data, truncate=True)
+
+
+def h_inbox_read(k, data, out):
+    out.write(read_bytes(os.path.join(INBOX, k + ".jsonl")))
+    return 0
+
+
+# Only these three consume stdin. Everything else must answer without touching it: an ssh
+# client that keeps stdin open would otherwise hang the gate on a plain read.
+STDIN_OPS = ("thread append", "thread append proven", "inbox append", "inbox marker write")
+
+HANDLERS = {
+    "thread append": h_thread_append,
+    "thread append proven": h_thread_append_proven,
+    "thread read": h_thread_read,
+    "thread list": h_thread_list,
+    "thread list marked": h_thread_list_marked,
+    "thread store read": h_thread_store,
+    "inbox active list": h_active_list,
+    "inbox active read": h_active_read,
+    "inbox pid test": h_pid_test,
+    "inbox append": h_inbox_append,
+    "inbox register": h_register,
+    "inbox marker write": h_marker_write,
+    "inbox read": h_inbox_read,
+}
+
+
+# ---------- entry ----------
+def _logsafe(s, limit=160):
+    """One syslog/stderr field: printable ASCII only, capped. A filename or an OSError text
+    must not be able to start a new log line or inject terminal escapes."""
+    return re.sub(r"[^\x20-\x7e]", "?", str(s))[:limit]
+
+
+def _audit(level, label, detail=""):
+    fn = {"accept": syslog.LOG_INFO, "refuse": syslog.LOG_WARNING, "warn": syslog.LOG_WARNING}.get(
+        level, syslog.LOG_INFO
+    )
+    try:
+        syslog.syslog(fn, f"wake-gate {level} {_logsafe(label, 40)} {_logsafe(detail)}")
+    except OSError:
+        pass
+
+
+def run(cmd, data, out):
+    hit = match(cmd)
+    if hit is None:
+        _audit("refuse", "not a wake-store op", f"len={len(cmd)}")
+        sys.stderr.write("wake-gate: refused (not a wake-store op)\n")
+        return 1
+    label, vals = hit
+    if len(set(vals)) > 1:
+        _audit("refuse", label, "mismatched keys")
+        sys.stderr.write("wake-gate: refused (mismatched keys)\n")
+        return 1
+    vals = vals[:1]
+    try:
+        _check_store()
+        rc = HANDLERS[label](*(vals or [None]), data, out) or 0
+    except Refuse as e:
+        _audit("refuse", label, str(e)[:160])
+        sys.stderr.write(f"wake-gate: refused: {_logsafe(str(e))}\n")
+        return 1
+    except OSError as e:
+        # Name what was refused: a bare errno said a message was lost, never which thread or
+        # which path. `key` is the token from the matched shape (the thread id on append), and
+        # `target` is the path the kernel reported, so the basename names the file and its
+        # directory names the store. strerror can be None, and "(None)" was no help.
+        key = vals[0] if vals else "-"
+        target = getattr(e, "filename", "") or "-"
+        detail = f"errno={e.errno} key={key} target={target}"
+        _audit("refuse", label, _logsafe(detail))
+        sys.stderr.write(
+            "wake-gate: io error: {} (errno={}, key={}, target={})\n".format(
+                _logsafe(e.strerror or "unknown error", 80), e.errno, _logsafe(key, 64), _logsafe(target, 120)
+            )
+        )
+        return 1
+    _audit("accept", label, vals[0] if vals else "-")
+    return rc
+
+
+def main():
+    syslog.openlog("wake-gate", syslog.LOG_PID, syslog.LOG_AUTH)
+    cmd = (os.environ.get("SSH_ORIGINAL_COMMAND") or "").strip()
+    if not cmd:
+        _audit("refuse", "empty command")
+        sys.stderr.write("wake-gate: no command (interactive shell refused)\n")
+        return 1
+    hit = match(cmd)
+    data = b""
+    if hit is not None and hit[0] in STDIN_OPS:
+        data = sys.stdin.buffer.read(MAX_WRITE + 1)
+    return run(cmd, data, sys.stdout.buffer)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

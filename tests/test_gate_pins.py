@@ -46,6 +46,10 @@ PINNED = (
     "mkdir -p {T} 2>/dev/null || sudo mkdir -p {T}; if [ -e {T}/{K}.jsonl ]; then "
     "dd of={T}/{K}.jsonl oflag=append conv=notrunc,nocreat status=none; "
     "else cat >> {T}/{K}.jsonl; fi",
+    # wake.thread_append with a sender proof: a route of its own so a gate that predates it
+    # refuses the call instead of appending the proof line, and the token never becomes a record
+    # (#611). A host must have this route staged before the client that sends it is installed.
+    "wake-proven-append {T}/{K}.jsonl",
     # wake.thread_read: --thread, --reply, and --inbox's per-thread fallback
     "cat {T}/{K}.jsonl 2>/dev/null",
     # wake.threads_all: the one store-wide read (#165)
@@ -182,10 +186,40 @@ def empty_store_confirmation(test):
     return slurp(log).splitlines()
 
 
+def proven_append(test):
+    """The proven-append route: a bot silent record where the host requires a proven sender.
+
+    The one run that builds it, so the pin is reached rather than merely plausible. The stub host
+    records the command and answers 0: what the gate does with the call is test_sender_proof.py.
+    """
+    log = os.path.join(test.tmp, "hostops-proven.log")
+    hostops = os.path.join(test.fakebin, "hostops-proven")
+    write_exe(hostops, '#!/bin/sh\necho "$1" >> ' + log + "\nexit 0")
+    open(log, "w").close()
+    r = test.wake(
+        "engineer",
+        "proven note",
+        "--silent",
+        env={
+            "WAKE_HOSTOPS": hostops,
+            "WAKE_SENDER_BOT_ID": "bot-coordinator-0001",
+            "WAKE_SENDER_TOKEN": "test-sender-token",
+            "WAKE_SENDER_REQUIRED": "1",
+            "WAKE_SOURCE": "bot:coordinator",
+        },
+    )
+    test.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+    return slurp(log).splitlines()
+
+
 def every_shape(test):
     """Every command the two programs built, in the order they were seen."""
     commands = (
-        list(exercise(test)) + list(exercise_inbox_io(test)) + refused_store_read(test) + empty_store_confirmation(test)
+        list(exercise(test))
+        + list(exercise_inbox_io(test))
+        + refused_store_read(test)
+        + empty_store_confirmation(test)
+        + proven_append(test)
     )
     if not IS_ROOT:
         commands += inbox_read_over_the_host(test)

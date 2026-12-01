@@ -7,6 +7,23 @@ The version lives in `bin/wake_config.py` (`VERSION`) and is sent as `User-Agent
 
 ### Added
 
+- **The store, not the caller's environment, decides whether a silent record may claim a bot
+  (#611).** Blanking `WAKE_SENDER_REQUIRED=` used to switch the silent-sender guard off, and that
+  guard only ever ran in the caller's own process. Now the gate that fronts the thread store
+  refuses any appended record whose `from` or `owner` claims a bot unless the append carries
+  `v1 <botId>:<token>` as its first line. A label is read the same way in the gate and the CLI:
+  NFKC first, then stripped, the `bot:` prefix case-insensitive, the alias case-insensitive against
+  `bots.tsv`, and a proof names the one bot every such label must be. The gate asks the API's
+  loopback sender reader with no environment proxy and refuses any 3xx. The proof is a route of its
+  own (`wake-proven-append`), so a gate that predates it refuses the whole call instead of appending
+  the proof, and the token never reaches the store or a log line. `bin/wake` attaches the proof
+  whenever the run holds one, so `WAKE_SENDER_REQUIRED` unset or `0` no longer costs a valid run its
+  proof; it refuses a bot label with no token locally only where the host requires one, and an empty
+  `WAKE_SENDER_REQUIRED` in the caller's environment reads as unset, so the host's file layer answers.
+  Human, skill and harness labels need no proof. The gate ships as `deploy/gate/rakazo-wake-gate.v12`,
+  sha256 `d1854197772d97d5d356a34fffa76bb2a2ff24c7df7d5abf2776eeb279911fd4`, so an install can be
+  checked against the bytes rather than the filename; installing it stays a host action.
+
 - **A rotation record names the bot that ran it, and says how far that name is proven (#455).**
   Every line's `source` is the same label for every run in a shared home, so two rotations six
   minutes apart could not be told apart. Each line now also carries `sender`, the bot id the

@@ -1863,9 +1863,38 @@ class SilentDeliveryTests(WakeTestCase):
         self.assertIn("[dry-run] would ask engineer", r.stdout)
         self.assertEqual(self.hook.requests, [])
 
-    def test_a_silent_reply_records_the_answer_but_does_not_queue_a_bot_notification(self):
-        """A reply's notification is stored, not POSTed, so on a host that requires a proven sender
-        the answer still lands in the thread and the asker is left to read it (#499)."""
+    def test_a_silent_reply_queues_a_proven_notice_instead_of_ringing(self):
+        """A reply's notification is stored, not POSTed, so no run starts and nothing posts to the
+        asker's chat (#499).
+
+        The answer and the notice both name a bot, so since #611 they carry this run's sender
+        proof: the run is a bot's, and the platform exports its token into every command of it.
+        A run that holds no token is refused instead - see the test below.
+        """
+        self.put_key("bot-engineer-0002")
+        r = self.wake("--ask", "engineer", "is CI green?", "--silent", env={"WAKE_SOURCE": "bot:coordinator"})
+        tid = re.search(r"thread (\S+)", r.stdout).group(1)
+        r = self.wake(
+            "--reply",
+            tid,
+            "yes",
+            env={
+                "WAKE_SOURCE": "bot:engineer",
+                "WAKE_SENDER_REQUIRED": "1",
+                "WAKE_SENDER_BOT_ID": "bot-engineer-0002",
+                "WAKE_SENDER_TOKEN": "test-sender-token",
+            },
+        )
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("queued silently", r.stdout)
+        self.assertEqual(self.thread(tid)[1]["text"], "yes")
+        self.assertEqual(self.hook.requests, [], "a silent reply rang the asker, so a run started")
+        notices = [name for name in os.listdir(os.path.join(self.state, "threads")) if name != tid + ".jsonl"]
+        self.assertEqual(len(notices), 1, "the asker got no notice to find with --pending")
+
+    def test_a_silent_reply_without_a_token_is_refused_instead_of_recorded_unproven(self):
+        """#611: the answer itself names a bot, so on a host that requires a proven sender nothing
+        is recorded when this run holds no token - not even the answer, and not a no-ring notice."""
         self.put_key("bot-engineer-0002")
         r = self.wake("--ask", "engineer", "is CI green?", "--silent", env={"WAKE_SOURCE": "bot:coordinator"})
         tid = re.search(r"thread (\S+)", r.stdout).group(1)
@@ -1875,14 +1904,9 @@ class SilentDeliveryTests(WakeTestCase):
             "yes",
             env={"WAKE_SOURCE": "bot:engineer", "WAKE_SENDER_REQUIRED": "1"},
         )
-        self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertIn("no ring", r.stdout)
-        self.assertEqual(self.thread(tid)[1]["text"], "yes")
-        for name in os.listdir(os.path.join(self.state, "threads")):
-            if name == tid + ".jsonl":
-                continue
-            with open(os.path.join(self.state, "threads", name)) as f:
-                self.assertNotIn("yes", f.read(), "a bot notification was queued silently")
+        self.assertEqual(r.returncode, 1, r.stdout)
+        self.assertIn("holds no WAKE_SENDER_TOKEN", r.stderr)
+        self.assertEqual([rec["kind"] for rec in self.thread(tid)], ["ask"])
 
     def test_a_human_silent_note_still_queues_where_a_sender_must_be_proven(self):
         """The rule is about a bot identity: a human or agent label names no bot, and the store has
