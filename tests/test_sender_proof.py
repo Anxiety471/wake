@@ -64,6 +64,59 @@ class FakeSenderReader:
         self.server.server_close()
 
 
+class Answerer:
+    """A loopback server that answers every request the same way and records each path it saw.
+
+    It stands in for an http_proxy (answers as the API would, for any token) and for a reader that
+    redirects; a redirect target records the request it was sent, so a followed redirect shows up.
+    """
+
+    def __init__(self, status=200, answer=None, location=None):
+        self.hits = []
+        outer = self
+        body = json.dumps(answer or {}).encode()
+
+        class Handler(BaseHTTPRequestHandler):
+            def _answer(self):
+                self.rfile.read(int(self.headers.get("Content-Length", 0)))
+                outer.hits.append(self.path)
+                self.send_response(status)
+                if location:
+                    self.send_header("Location", location)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            do_POST = _answer
+            do_GET = _answer
+
+            def log_message(self, *args):
+                pass
+
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.url = f"http://127.0.0.1:{self.server.server_address[1]}/internal/wake-sender"
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+
+    def close(self):
+        self.server.shutdown()
+        self.server.server_close()
+
+
+#: Bot labels that name a bot once normalized (NFKC, stripped, the prefix case-folded): case, padding,
+#: and the fullwidth colon and letters. Escapes keep this file ASCII. None of them names COORDINATOR
+#: unless the entry says so.
+BOT_LABEL_VARIANTS = (
+    "Bot:coordinator",
+    "BOT:crumb",
+    " bot:coordinator",
+    "bOt:engineer",
+    "bot\uff1agrok",
+    "\uff42\uff4f\uff54:crumb",
+)
+NOT_COORDINATOR = ("BOT:crumb", "bOt:engineer", "bot\uff1agrok", "\uff42\uff4f\uff54:crumb")
+
+
 class SenderProofTests(WakeTestCase):
     def setUp(self):
         super().setUp()
@@ -78,6 +131,7 @@ class SenderProofTests(WakeTestCase):
         self.gate = os.path.join(self.fakebin, "hostops-gate")
         stub = (
             "#!/usr/bin/env python3\n"
+            "import os\n"
             "import sys\n"
             "path = @GATE@\n"
             "with open(path) as f:\n"
@@ -89,7 +143,7 @@ class SenderProofTests(WakeTestCase):
             "mod.INBOX = @INBOX@\n"
             "mod.ACTIVE = @ACTIVE@\n"
             "mod.REGISTRY = @REGISTRY@\n"
-            "mod.SENDER_VERIFY = @VERIFY@\n"
+            'mod.SENDER_VERIFY = os.environ.get("WAKE_TEST_VERIFY_URL") or @VERIFY@\n'
             "mod._TEMPLATES = [\n"
             '    (label, tpl.replace("{T}", mod.THREADS).replace("{A}", mod.ACTIVE).replace("{I}", mod.INBOX))\n'
             "    for label, tpl in mod.ROUTES\n"
@@ -185,23 +239,55 @@ class SenderProofTests(WakeTestCase):
         self.assertIn("needs a sender proof", r.stderr)
         self.assertEqual(self.stored(), [])
 
-    def test_a_blanked_flag_no_longer_writes_a_bot_record(self):
-        """The bypass: blank WAKE_SENDER_REQUIRED and a bot identity used to land unproven."""
+    def test_a_blanked_flag_with_a_token_lands_through_the_proven_route(self):
+        """Blanking WAKE_SENDER_REQUIRED does not drop the proof: a run that holds a valid token
+        attaches it, the gate verifies it, and the token never becomes a record (#611)."""
         self.make_store()
         r = self.wake("engineer", "note", "--silent", env=self.bot_env(WAKE_SENDER_REQUIRED=""))
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        [rec] = self.stored()
+        self.assertEqual(rec["from"], "bot:coordinator")
+        self.assertEqual([c["botId"] for c in self.reader.calls], [COORDINATOR])
+        for name in os.listdir(self.threads):
+            with open(os.path.join(self.threads, name), "rb") as f:
+                self.assertNotIn(COORD_TOKEN.encode(), f.read(), "the sender token was written into the store")
+
+    def test_a_blanked_flag_without_a_token_is_refused_by_the_gate(self):
+        """With no token nothing stands for the bot: the plain append carries no proof, so the gate
+        refuses it and nothing is stored. The CLI does not refuse first; the flag is not required."""
+        self.make_store()
+        r = self.wake("engineer", "note", "--silent", env=self.bot_env(WAKE_SENDER_REQUIRED="", WAKE_SENDER_TOKEN=""))
         self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
-        self.assertIn("cannot write thread", r.stderr)
+        self.assertIn("carries none", r.stderr)
         self.assertEqual(self.stored(), [])
 
-    def test_a_zero_flag_no_longer_writes_a_bot_record(self):
+    def test_a_zero_flag_with_a_token_lands_through_the_proven_route(self):
         self.make_store()
         r = self.wake("engineer", "note", "--silent", env=self.bot_env(WAKE_SENDER_REQUIRED="0"))
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        [rec] = self.stored()
+        self.assertEqual(rec["from"], "bot:coordinator")
+        self.assertEqual([c["botId"] for c in self.reader.calls], [COORDINATOR])
+
+    def test_a_zero_flag_without_a_token_is_refused_by_the_gate(self):
+        self.make_store()
+        r = self.wake("engineer", "note", "--silent", env=self.bot_env(WAKE_SENDER_REQUIRED="0", WAKE_SENDER_TOKEN=""))
         self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn("carries none", r.stderr)
         self.assertEqual(self.stored(), [])
 
-    def test_a_dry_run_ask_carries_no_unproven_bot_record_either(self):
+    def test_a_dry_run_ask_with_a_token_lands_through_the_proven_route(self):
         self.make_store()
         r = self.wake("--ask", "engineer", "q", "--no-send", env=self.bot_env(WAKE_SENDER_REQUIRED=""))
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        [rec] = self.stored()
+        self.assertEqual((rec["from"], rec["kind"]), ("bot:coordinator", "ask"))
+
+    def test_a_dry_run_ask_without_a_token_is_refused_by_the_gate(self):
+        self.make_store()
+        r = self.wake(
+            "--ask", "engineer", "q", "--no-send", env=self.bot_env(WAKE_SENDER_REQUIRED="", WAKE_SENDER_TOKEN="")
+        )
         self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
         self.assertEqual(self.stored(), [])
 
@@ -274,6 +360,144 @@ class SenderProofTests(WakeTestCase):
         two += json.dumps({"from": "bot:engineer", "text": "second"}) + "\n"
         r = self.run_gate(self.append_cmd(), two)
         self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertEqual(self.stored(), [])
+
+    # ---- one normalization for every bot label, from and owner alike (#611) ------------------
+
+    def proven_cmd(self, tid="t1"):
+        return "wake-proven-append " + os.path.join(self.threads, tid + ".jsonl")
+
+    def proven_data(self, rec, bot=COORDINATOR, token=COORD_TOKEN):
+        return "v1 " + bot + ":" + token + "\n" + json.dumps(rec) + "\n"
+
+    def gate_env(self, **extra):
+        """The gate's child environment: no proxy variable of the caller's, in any case, and nothing
+        that could make a loopback request leave the process another way."""
+        env = {
+            k: v
+            for k, v in os.environ.items()
+            if k.lower() not in ("http_proxy", "https_proxy", "no_proxy", "all_proxy")
+        }
+        env["PYTHONDONTWRITEBYTECODE"] = "1"
+        env.update(extra)
+        return env
+
+    def test_every_bot_label_variant_is_refused_unproven_on_the_plain_route(self):
+        self.make_store()
+        for label in BOT_LABEL_VARIANTS:
+            with self.subTest(label=label):
+                r = self.run_gate(self.append_cmd(), json.dumps({"from": label, "text": "unproven"}) + "\n")
+                self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+                self.assertIn("needs a sender proof", r.stderr)
+        self.assertEqual(self.stored(), [])
+
+    def test_a_bot_owner_variant_is_refused_unproven_on_the_plain_route(self):
+        self.make_store()
+        for label in BOT_LABEL_VARIANTS:
+            with self.subTest(owner=label):
+                rec = {"from": "human:x", "owner": label, "text": "unproven"}
+                r = self.run_gate(self.append_cmd(), json.dumps(rec) + "\n")
+                self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+                self.assertIn("needs a sender proof", r.stderr)
+        self.assertEqual(self.stored(), [])
+
+    def test_a_proof_for_one_bot_cannot_land_another_bots_label_in_any_spelling(self):
+        """The coordinator's proof stands for the coordinator and nobody else, whatever the spelling."""
+        self.make_store()
+        for label in NOT_COORDINATOR:
+            with self.subTest(from_=label):
+                r = self.run_gate(self.proven_cmd(), self.proven_data({"from": label, "text": "x"}))
+                self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+                self.assertIn("cannot stand for", r.stderr)
+            with self.subTest(owner=label):
+                rec = {"from": "human:x", "owner": label, "text": "x"}
+                r = self.run_gate(self.proven_cmd(), self.proven_data(rec))
+                self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+                self.assertIn("cannot stand for", r.stderr)
+        self.assertEqual(self.stored(), [])
+
+    def test_the_proof_for_the_named_bot_lands_in_every_spelling_of_its_label(self):
+        """Normalization is for the match only: the same bot in another case or padding still lands."""
+        self.make_store()
+        for label in ("Bot:coordinator", " bot:coordinator", "BOT:coordinator"):
+            with self.subTest(label=label):
+                r = self.run_gate(self.proven_cmd(), self.proven_data({"from": label, "text": "x"}))
+                self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(len(self.stored()), 3)
+
+    def test_the_cli_refuses_every_bot_label_variant_it_cannot_prove(self):
+        """The CLI reads the same labels as the gate: where the host requires a proof and this run holds
+        none, a padded or fullwidth or upper-case bot label is a bot label and is refused before the write."""
+        self.make_store()
+        for label in BOT_LABEL_VARIANTS:
+            with self.subTest(label=label):
+                r = self.wake("engineer", "note", "--silent", env=self.bot_env(WAKE_SOURCE=label, WAKE_SENDER_TOKEN=""))
+                self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+                self.assertIn("holds no sender token", r.stderr)
+        self.assertEqual(self.stored(), [])
+
+    def test_an_owner_naming_another_bot_is_refused_even_under_a_proof_for_the_from_bot(self):
+        self.make_store()
+        rec = {"from": "bot:coordinator", "owner": "bot:engineer", "text": "x"}
+        r = self.run_gate(self.proven_cmd(), self.proven_data(rec))
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn("cannot stand for", r.stderr)
+        self.assertEqual(self.stored(), [])
+
+    def test_a_human_record_with_a_human_owner_needs_no_proof(self):
+        self.make_store()
+        r = self.run_gate(self.append_cmd(), json.dumps({"from": "human:x", "owner": "human:x"}) + "\n")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(len(self.stored()), 1)
+
+    # ---- the verification call: no proxy, no redirect (#611) ---------------------------------
+
+    def test_a_proxy_in_the_environment_cannot_vouch_for_a_wrong_token(self):
+        """http_proxy pointed at a server that answers 200 for the claimed bot: the gate must not send
+        the sender check through it, so the wrong token is refused by the real reader and the proxy
+        sees nothing."""
+        self.make_store()
+        proxy = Answerer(200, answer={"botId": COORDINATOR})
+        self.addCleanup(proxy.close)
+        env = self.gate_env(http_proxy=proxy.url, HTTP_PROXY=proxy.url, WAKE_TEST_VERIFY_URL="")
+        r = subprocess.run(
+            [self.gate, self.proven_cmd()],
+            input=self.proven_data({"from": "bot:coordinator", "text": "x"}, token="not-the-token"),
+            capture_output=True,
+            text=True,
+            timeout=60,
+            env=env,
+        )
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn("was refused", r.stderr)
+        self.assertEqual(proxy.hits, [], "the sender check went through an environment proxy")
+        self.assertEqual(self.stored(), [])
+
+    def test_a_redirect_from_the_reader_is_a_refusal_not_a_second_request(self):
+        """A 3xx from the reader is never followed: urllib would re-send the proof to wherever it
+        names. The target answers 200 for the claimed bot, so a followed redirect would land the record."""
+        self.make_store()
+        # 301-303 turn a POST into a GET at the target (the one that fails at 39c0c81); 307 and 308 keep
+        # the method, which urllib already refuses to follow for a POST, so they are guards only.
+        for code in (301, 302, 303, 307, 308):
+            with self.subTest(code=code):
+                target = Answerer(200, answer={"botId": COORDINATOR})
+                self.addCleanup(target.close)
+                redirector = Answerer(code, location=target.url)
+                self.addCleanup(redirector.close)
+                env = self.gate_env(WAKE_TEST_VERIFY_URL=redirector.url)
+                r = subprocess.run(
+                    [self.gate, self.proven_cmd()],
+                    input=self.proven_data({"from": "bot:coordinator", "text": "x"}),
+                    capture_output=True,
+                    text=True,
+                    timeout=60,
+                    env=env,
+                )
+                self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+                self.assertIn("was refused", r.stderr)
+                self.assertEqual(target.hits, [], "the gate followed a redirect and re-sent the proof")
+                self.assertEqual(len(redirector.hits), 1)
         self.assertEqual(self.stored(), [])
 
 

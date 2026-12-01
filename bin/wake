@@ -12,6 +12,7 @@ import shutil
 import subprocess
 import sys
 import time
+import unicodedata
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -286,7 +287,7 @@ PROVEN_HINT = " (this host's gate does not know the proven-append route: install
 
 
 def thread_append(tid, rec):
-    proof = store_sender_proof(rec.get("from"))
+    proof = store_sender_proof(rec.get("from"), rec.get("owner"))
     line = json.dumps(rec, ensure_ascii=False) + "\n"
     path = q(f"{THREADS}/{tid}.jsonl")
     proven = bool(proof) and in_container()
@@ -538,7 +539,9 @@ def threads_addressed(sender):
     `--inbox` lists what I asked; this lists what is waiting on me, which is how a silently
     queued message is found: it started no run, so the next turn has to look.
     """
-    alias = sender.split(":", 1)[1] if ":" in sender else sender
+    alias = bot_alias(sender)
+    if alias is None:
+        alias = sender.split(":", 1)[1] if ":" in sender else sender
     threads = threads_all()
     if threads is None:
         threads = threads_all_one_by_one()
@@ -980,33 +983,49 @@ def own_sender_proof():
     return bot_id + ":" + token if bot_id and token else ""
 
 
+def bot_alias(label):
+    """The alias a label claims when it names a bot, else None (#611).
+
+    The gate's rule, mirrored: NFKC first (a fullwidth colon or letter is the same label), then
+    strip, then the 'bot:' prefix compared case-insensitively, and the alias lowercased to meet
+    bots.tsv. Every caller that reads an alias out of a label goes through here.
+    """
+    if not isinstance(label, str):
+        return None
+    value = unicodedata.normalize("NFKC", label).strip()
+    if value[:4].lower() != "bot:":
+        return None
+    return value[4:].strip().lower()
+
+
 def claims_bot(source):
-    """True when this sender label names a bot: a registered alias, or any bot: label."""
-    if (source or "").lower().startswith("bot:"):
-        return True
-    return os.path.exists(REGISTRY) and any("bot:" + x["alias"] == source for x in load())
+    """True when this sender label names a bot: any label bot_alias reads as one (#611)."""
+    return bot_alias(source) is not None
 
 
-def store_sender_proof(source):
-    """The proof a direct store append must carry for this source, or "" when it needs none.
+def store_sender_proof(*sources):
+    """The proof a direct store append must carry for these fields, or "" when it needs none.
 
     A silent wake writes the shared store directly, so nothing on the HTTP edge resolves a sender
-    token: on a host where the fleet requires a proven sender, a record that names a bot carries
-    the run's own proof and the store gate checks it (#499, #611). A label that names no bot needs
-    none. Where the host does not say senders must be proven this keeps today's unproven append,
-    and the gate still decides what may land.
+    token. A record whose 'from' or 'owner' names a bot carries this run's own proof whenever the
+    run holds one, and the store gate checks it (#499, #611). Only where the host requires a proven
+    sender (WAKE_SENDER_REQUIRED on) and this run holds no token is the write refused here; with the
+    flag unset or 0 the CLI still proves whenever it can, and the gate decides what may land.
     """
-    if not claims_bot(source) or not sender_required():
+    claim = next((s for s in sources if claims_bot(s)), None)
+    if claim is None:
         return ""
     proof = own_sender_proof()
-    if not proof:
+    if proof:
+        return proof
+    if sender_required():
         sys.exit(
-            f"{source} names a bot, and this host requires a proven sender (WAKE_SENDER_REQUIRED=1),"
+            f"{claim} names a bot, and this host requires a proven sender (WAKE_SENDER_REQUIRED=1),"
             f" but this run holds no WAKE_SENDER_TOKEN to prove it: the store refuses a record that"
             f" names a bot when nothing stands for it. Run this from the bot's own run, or send it"
             f" as a wake (the HTTP path carries the proof in a header)."
         )
-    return proof
+    return ""
 
 
 def silent_sender_refusal(source):
@@ -1300,8 +1319,9 @@ def api_alias(bots, source):
     The API registers an agent under the alias the fleet uses ("engineer", "potato"), and a bot's
     WAKE_SOURCE carries that same alias, so the alias is the one name both sides agree on.
     """
-    if source.startswith("bot:"):
-        return source.split(":", 1)[1]
+    alias = bot_alias(source)
+    if alias is not None:
+        return alias
     b = own_bot(bots)
     return b["alias"] if b else None
 
@@ -1515,8 +1535,9 @@ def reply(tid, text, source, notify, force, silent=False, notify_explicit=False,
     print(f"replied on thread {tid} (owner {owner}, reply_to {reply_to}): {text}")
     ts = time.strftime("%Y-%m-%dT%H:%M:%S%z")
     if is_target:
-        if owner.startswith("bot:") and owner[4:] not in ("container", source[4:]):
-            tgt = resolve(owner[4:], load())
+        owner_alias = bot_alias(owner)
+        if owner_alias is not None and owner_alias not in ("container", bot_alias(source)):
+            tgt = resolve(owner_alias, load())
             if tgt and notify:
                 if silent:
                     queue_silent(tgt, f"reply on thread {tid}: {text}", source, kind="reply", what="reply")
@@ -1542,7 +1563,8 @@ def reply(tid, text, source, notify, force, silent=False, notify_explicit=False,
             else:
                 print("  no live session inbox found; the owner reads the thread with: wake --thread " + tid)
     else:
-        tgt = resolve(reply_to[4:], load()) if reply_to.startswith("bot:") else None
+        reply_alias = bot_alias(reply_to)
+        tgt = resolve(reply_alias, load()) if reply_alias is not None else None
         if tgt:
             if silent:
                 queue_silent(
@@ -1830,7 +1852,7 @@ if a.reply:
             a.reply[0],
             " ".join(a.reply[1:]),
             a.source,
-            a.notify or a.source.startswith("bot:"),
+            a.notify or claims_bot(a.source),
             a.force,
             a.silent,
             a.notify,

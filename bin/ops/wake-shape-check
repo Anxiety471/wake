@@ -25,6 +25,7 @@ import socket
 import sys
 import time
 import types
+import unicodedata
 
 BUILDERS = ("thread_append", "thread_read", "threads_mine", "inbox_live", "inbox_push")
 # The helpers those builders are assembled from. `--inbox` reads the whole store in one call
@@ -44,6 +45,7 @@ HELPERS = (
     # own, so an install must check it against the gate like every other command.
     "store_sender_proof",
     "own_sender_proof",
+    "bot_alias",
     "claims_bot",
     "sender_required",
 )
@@ -142,6 +144,7 @@ def namespace(commands, state):
         "os": os,
         "sys": sys,
         "re": re,
+        "unicodedata": unicodedata,
         "shlex": shlex,
         "hashlib": hashlib,
         "socket": socket,

@@ -6,11 +6,12 @@
 # shape can execute. Thread append is the one route whose prologue moves between wake
 # versions (it only mkdirs/chmods the store, and this gate never executes it): the append
 # tail is matched exactly and the prologue must be one of the known mkdir/chmod statements.
-# A record that claims a bot label must prove it. The plain append route refuses one, and the
-# proven route (wake-proven-append <thread>.jsonl, stdin = one 'v1 <botId>:<token>' line and then
-# the records) checks the proof against the host registry and the API's sender reader before
-# anything lands. The proof line is consumed here and never written to the store, and no audit
-# line ever carries it: the detail names the bot id, never the token (#611).
+# A record whose 'from' or 'owner' claims a bot label must prove it; a label is read the same way
+# everywhere here (NFKC, stripped, 'bot:' case-insensitive, alias case-insensitive; #611). The plain
+# append route refuses one, and the proven route (wake-proven-append <thread>.jsonl, stdin = one
+# 'v1 <botId>:<token>' line and then the records) checks the proof against the host registry and
+# the API's sender reader before anything lands. The proof line is consumed here and never written to
+# the store, and no audit line ever carries it: the detail names the bot id, never the token (#611).
 # Every open is O_NOFOLLOW | O_NONBLOCK and judged by fstat on the fd
 # (regular file, one link): a planted symlink cannot redirect a write into authorized_keys or
 # a bot key, a planted FIFO cannot block the gate, and a hardlink cannot aim an op at a file
@@ -24,6 +25,7 @@ import stat
 import sys
 import syslog
 import time
+import unicodedata
 import urllib.error
 import urllib.request
 
@@ -449,18 +451,38 @@ def _records(data):
     return recs or None
 
 
+def _bot_alias(label):
+    """The alias a label claims when it names a bot, else None (#611).
+
+    NFKC first, so a fullwidth colon or letter is the same label as its ASCII form; then strip; then
+    the 'bot:' prefix compared case-insensitively; the alias is lowercased to meet bots.tsv. Every
+    bot claim goes through here, the 'from' and the 'owner' field alike.
+    """
+    if not isinstance(label, str):
+        return None
+    value = unicodedata.normalize("NFKC", label).strip()
+    if value[: len(BOT_MARK)].lower() != BOT_MARK:
+        return None
+    return value[len(BOT_MARK) :].strip().lower()
+
+
 def _bot_claims(recs):
-    """The 'from' values in these records that name a bot, in order."""
-    return [r["from"] for r in recs if isinstance(r.get("from"), str) and r["from"].startswith(BOT_MARK)]
+    """The 'from' and 'owner' values in these records that name a bot, in order."""
+    return [r.get(field) for r in recs for field in ("from", "owner") if _bot_alias(r.get(field)) is not None]
 
 
 def _alias_bot_id(alias):
-    """The bot id the host registry gives this alias, or None: no registry, no alias, no answer."""
+    """The bot id the host registry gives this alias, or None: no registry, no alias, no answer.
+
+    Aliases are compared case-insensitively (NFKC and stripped on both sides); ids are exact.
+    """
+    if not alias:
+        return None
     try:
         with open(REGISTRY, encoding="utf-8", errors="replace") as f:
             for line in f:
                 cols = line.rstrip("\n").split("\t")
-                if len(cols) >= 2 and cols[0] == alias:
+                if len(cols) >= 2 and _bot_alias("bot:" + cols[0]) == alias:
                     return cols[1].strip() or None
     except OSError:
         return None
@@ -482,6 +504,18 @@ def _proof_claim(proof):
     return bot_id, token
 
 
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    """A 3xx is a refusal, not a second request: urllib would re-send the token to where it names."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+#: The sender check never goes through an environment proxy (http_proxy would answer for the API
+#: and vouch for any token) and never follows a redirect (#611).
+_SENDER_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect)
+
+
 def _sender_verified(bot_id, token):
     """True when the API says this token is this bot's sender secret. Any doubt is False."""
     body = json.dumps({"botId": bot_id, "token": token}).encode()
@@ -492,7 +526,7 @@ def _sender_verified(bot_id, token):
         headers={"Content-Type": "application/json", "User-Agent": "wake-gate"},
     )
     try:
-        with urllib.request.urlopen(req, timeout=SENDER_TIMEOUT) as r:
+        with _SENDER_OPENER.open(req, timeout=SENDER_TIMEOUT) as r:
             if r.status != 200:
                 return False
             answer = json.loads(r.read(4096).decode() or "{}")
@@ -530,10 +564,9 @@ def h_thread_append_proven(k, data, out):
     recs = _records(payload)
     if recs is None:
         raise Refuse("payload is not one JSON object per line")
-    for from_ in _bot_claims(recs):
-        alias = from_[len(BOT_MARK) :]
-        if _alias_bot_id(alias) != bot_id:
-            raise Refuse(f"a proof for {bot_id} cannot stand for {_logsafe(from_, 64)}")
+    for label in _bot_claims(recs):
+        if _alias_bot_id(_bot_alias(label)) != bot_id:
+            raise Refuse(f"a proof for {bot_id} cannot stand for {_logsafe(label, 64)}")
     if not _sender_verified(bot_id, token):
         raise Refuse(f"the sender proof for {bot_id} was refused")
     append_bytes(os.path.join(THREADS, k + ".jsonl"), payload)
