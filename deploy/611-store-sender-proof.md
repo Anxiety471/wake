@@ -134,15 +134,20 @@ refused either way, so do the three together.
 
 ## Verification after each step
 
-- Step 1: the loopback curl above answers 400; the proxy `POST` answers 404; `systemctl show -p MainPID --value rakazo-api`
-  is unchanged after the deploy settles; no 5xx in the API log for `/internal/wake-sender`.
+- Step 1: three answers from the loopback reader, not one - `-d '{}'` answers `400` (mounted, empty
+  body refused); a real bot id plus that bot's sender token answers `200` (`{"ok":true,"botId":...}`,
+  the only proof the reader resolves a secret); the same id with one character of the token changed
+  answers `401`. Then the proxy `POST` answers 404, `systemctl show -p MainPID --value rakazo-api` is
+  unchanged after the deploy settles, and no 5xx in the API log for `/internal/wake-sender`. A 400
+  alone is not a pass: on 2026-12-01 the #84 route answered 400 while it 401'd every real sender (#85).
 - Step 2: from the container, a human silent send still queues
   (`wake engineer "probe" --silent`); a hand-built unproven bot append is refused
   (`ssh wakeops@the-gate-host "wake-proven-append /var/lib/rakazo-wake/threads/<id>.jsonl"` with a bot
   record on stdin answers `wake-gate: refused` and the file does not grow). Do not use the real
   store for this: run it against a scratch gate process, or accept the refusal as the only outcome.
-- Step 3: `wake --silent` from a bot run lands, and `grep -c 'v1 ' /var/lib/rakazo-wake/threads/*`
-  answers 0 everywhere (the proof never reaches the store).
+- Step 3: `wake --silent` from a bot run lands, and no store line has the proof shape
+  (`v1 <botId>:<token>`: a 20+ character id, then `:`, then a token) - expect 0. Do not grep `v1 `
+  alone: ordinary prose ("wake v1 ...") answers non-zero and looks like a leak.
 - Step 4: in a bot run, `WAKE_SENDER_REQUIRED= wake engineer "probe" --silent` still lands (the file
   layer answers). A bot run with no token, `env -u WAKE_SENDER_TOKEN WAKE_SENDER_REQUIRED=0 wake engineer "probe" --silent`,
   is refused by the gate. If it lands instead, that is a finding, not a pass: stop and roll back.
@@ -167,6 +172,6 @@ changes it.
   with backups and rollback." Both merges are Engineer Bot's under the standing grant once CI is green
   and its SHIP is pinned to the head; the Hivemind one deploys on merge (step 1), and the install runs
   immediately after in the order above.
-- **Gate-in-repo policy (still Joshua's):** whether gate artifacts belong in the repository at all
-  (`deploy/gate/`); the design note says it is the maintainer's decision. If the answer is no, the
-  directory goes and the artifact travels out of band as before.
+- **Gate-in-repo policy (answered 2026-12-01 13:41 PHT):** keep `deploy/gate/` committed and amend
+  the note. The repository copy is the source of truth for the artifact; installing one stays a
+  per-machine host action (wake#287).
