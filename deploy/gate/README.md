@@ -1,17 +1,17 @@
 # Gate review copies
 
 `rakazo-wake-gate.vN` is the review copy of the SSH forced-command gate that fronts the wake
-thread and inbox store on the operator host. Nothing installs from here and nothing imports it:
-the installed copy is `/usr/local/bin/rakazo-wake-gate`, its sha256 is what CHANGELOG records as
-the gate's identity, and `bin/ops/wake-gate-check` is what reviews an artifact before install
-(hash, selftest, adversarial harness, e2e).
+thread and inbox store on the operator host. Nothing installs from here automatically and nothing
+imports it: the installed copy is `/usr/local/bin/rakazo-wake-gate`, its sha256 is what CHANGELOG
+records as the gate's identity, and `bin/ops/wake-gate-check` is what reviews an artifact before
+install (hash, selftest, adversarial harness, e2e).
 
 Why the file is here: a change the client depends on - a new route, a new refusal - has to be
 reviewable in the same pull request that sends it. The design note in `tests/test_gate_pins.py`
-still holds: where a gate lives is a property of one machine, never of the repository, and
-installing one stays a host action. Whether committing gate artifacts at all is the right answer
-is the maintainer's call; if it is no, this directory goes and the artifact travels out of band
-as it did before v12.
+holds in the part that matters: where a gate is installed is a property of one machine, never of
+the repository, and installing one stays a host action. The artifact itself lives here as the
+source of truth, and the review copy is the same bytes that are installed. The maintainer's call
+(2026-12-01) is to keep it committed and amend the note, not move it out of band.
 
 ## v12 (#611)
 
