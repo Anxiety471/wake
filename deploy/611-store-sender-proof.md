@@ -150,7 +150,7 @@ changes it.
 
 ## What needs Joshua
 
-- Merging the two PRs (wake and Hivemind #84) - both are his call, and the Hivemind one deploys on merge.
+- Merging the two PRs: Engineer Bot's under the standing grant once CI is green and its SHIP is pinned to the head; the Hivemind one deploys on merge.
 - Whether gate artifacts belong in the repository at all (`deploy/gate/`); the design note says it is
   the maintainer's decision. If the answer is no, the directory goes and the artifact travels out of
   band as before.
