@@ -8,9 +8,10 @@ a command shape and go green while every gated host quietly stopped using it. Th
 shipped a new store-wide read: the route had to be written by hand into the candidate gate, and
 nothing in the repository would have gone red if it had not been.
 
-Committing a gate to the repository would close that gap and contradict the design note that where
-a gate lives is a property of one machine, which is a decision for the maintainer. This file takes
-the other half: the shapes are pinned. A change to any command the client builds fails in CI until
+The repository keeps the gate artifact as the source of truth for the code, while where a gate is
+installed stays a property of one machine and remains a host action. Committing the artifact closes
+the gap where a command shape goes green while every gated host stops using it. This file takes the
+other half: the shapes are pinned. A change to any command the client builds fails in CI until
 the author edits PINNED in the same commit, and that edit is the review signal that the installed
 gate needs a new route before the client ships.
 
