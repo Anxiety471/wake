@@ -10,6 +10,9 @@ until it exists.
 
 The CLI attaches that proof whenever the run holds a sender token and the label claims a bot.
 `WAKE_SENDER_REQUIRED` does not switch the store check off; it only tells the API what to require.
+**Runbook:** `WAKE_SENDER_REQUIRED=0` no longer disables the check. A bot's silent send is proven
+whenever the run holds a token; without one it fails at the gate. Blanking the flag breaks that
+send instead of switching the check off.
 The gate normalizes bot claims (NFKC, strip, case-insensitive `bot:` prefix and alias) and reads the
 `owner` field like `from`. Its call to the API bypasses any environment proxy and refuses every redirect.
 
@@ -51,7 +54,7 @@ swap; keep it short.
    `curl -sS -o /dev/null -w '%{http_code}\n' -X POST http://127.0.0.1:3100/internal/wake-sender -d '{}'`
    answers `400` (not 404: 404 means the route is not live yet).
 
-   This merge deploys the route before the gate exists. That window is harmless: the route is additive,
+   This merge deploys the route before the gate exists. That window is intentional and harmless: the route is additive,
    loopback-only, and nothing calls it until the gate is installed. Through the public proxy the path falls
    to `location /` (the web app, port 5173), so a `POST https://<public-host>/internal/wake-sender`
    answers `404`; a `GET` answers `200` from the web app, so use `POST` for the check.
@@ -148,10 +151,12 @@ Follow-up, its own card: the inbox append route (`inbox append` in the gate, `in
 also takes a `from` field that can claim a bot. It is out of scope for #611 and no test or route here
 changes it.
 
-## What needs Joshua
+## Decisions
 
-- Merging the two PRs: Engineer Bot's under the standing grant once CI is green and its SHIP is pinned to the head; the Hivemind one deploys on merge.
-- Whether gate artifacts belong in the repository at all (`deploy/gate/`); the design note says it is
-  the maintainer's decision. If the answer is no, the directory goes and the artifact travels out of
-  band as before.
-- Installing the gate and the CLI, and writing `WAKE_SENDER_REQUIRED=1` into both file layers.
+- **Merge and install (answered 2026-12-01 12:33 PHT):** "Merge on Engineer's SHIP, then install now
+  with backups and rollback." Both merges are Engineer Bot's under the standing grant once CI is green
+  and its SHIP is pinned to the head; the Hivemind one deploys on merge (step 1), and the install runs
+  immediately after in the order above.
+- **Gate-in-repo policy (still Joshua's):** whether gate artifacts belong in the repository at all
+  (`deploy/gate/`); the design note says it is the maintainer's decision. If the answer is no, the
+  directory goes and the artifact travels out of band as before.
