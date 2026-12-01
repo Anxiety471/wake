@@ -30,8 +30,8 @@ b032537a6ba58c37cc0e8ba475429b01230848f53b526d83e1ea980189ce1b70
 # Artifact hashes, not secrets: the gate and CLI bytes the #611 deploy plan names, the live API
 # build it replaces, and the files installed right now that a rollback restores. Each is a public
 # artifact identifier recorded so an install can be checked against bytes rather than a filename.
-692b06fd7f3bc05207cfeae488204f186b54dacce874b517840b725d416bba69
-0236bd571082be12fe96cbbc6d0fdc885c910b39fa7746fbf219ce70a310982c
+d1854197772d97d5d356a34fffa76bb2a2ff24c7df7d5abf2776eeb279911fd4
+8accca727b33551d6204b2bd3ab1aeb7ba6f7882a7d5067163bd9a5e4343aba4
 66e39f11e6c534c72d9995f603db2ba1935b827893e310b305f687aac6d02d32
 b21b9c6421f669582a639af39e19ac6799dc3057b30f9a67c75457cb9db1a76e
 0a666bbcaa02946d1ff26c52d9202b73d307359b2454810029feee15c4c013ab

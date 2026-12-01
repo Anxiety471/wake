@@ -16,14 +16,26 @@ as it did before v12.
 ## v12 (#611)
 
 Adds `wake-proven-append <thread>.jsonl`: stdin is one `v1 <botId>:<token>` line, then the
-records. The gate resolves the alias in each record's `from` through `/var/lib/rakazo-wake/bots.tsv`,
-requires the proof to name that same bot, and asks the API's loopback sender reader
-(`http://127.0.0.1:3100/internal/wake-sender`) whether the token is that bot's. The proof line is
-consumed and never appended; no audit line carries it.
+records. A bot label is read one way everywhere in the gate: NFKC-normalized first (so a fullwidth colon or
+letter is the same label as its ASCII form), then stripped, then the `bot:` prefix compared
+case-insensitively, and the alias lowercased to meet `/var/lib/rakazo-wake/bots.tsv`. A record
+names a bot when its `from` or its `owner` does; both fields go through the same rule. The gate
+resolves each claimed alias through `bots.tsv`, requires the proof to name that same bot, and asks
+the API's loopback sender reader (`http://127.0.0.1:3100/internal/wake-sender`) whether the token is
+that bot's. So `Bot:coordinator`, ` bot:coordinator`, `BOT:crumb`, `bOt:engineer`, a fullwidth
+`bot\uff1agrok`, and fullwidth `\uff42\uff4f\uff54:crumb` are all bot claims: unproven they are
+refused, and a proof for one bot never stands for another. The proof line is consumed and never
+appended; no audit line carries it.
 
-The plain append route now refuses any payload that claims a bot, in any line. A client that
-predates v12 sends no proof, so its bot silent sends are refused until the client is updated:
-that is the fail-closed half of the change, not a bug.
+The verification call goes through an opener that ignores the environment's proxy variables and
+refuses every 3xx: a proxy would answer for the API and vouch for any token, and a followed redirect
+would re-send the token to wherever it names. A redirect from the reader is a refusal.
+
+The plain append route now refuses any payload that claims a bot in `from` or `owner`, in any line.
+A client that predates v12 sends no proof, so its bot silent sends are refused until the client is
+updated: that is the fail-closed half of the change, not a bug. The CLI attaches the proof whenever
+its run holds one, so a client with the flag unset or `0` and a valid token still lands through the
+proven route; only a run with no token is refused by the gate.
 
 ## Install order
 

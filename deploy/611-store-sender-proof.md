@@ -10,15 +10,15 @@ until it exists.
 
 The CLI attaches that proof whenever the run holds a sender token and the label claims a bot.
 `WAKE_SENDER_REQUIRED` does not switch the store check off; it only tells the API what to require.
-The gate normalizes bot claims (strip, case-insensitive `bot:` prefix and alias) and reads the
-`owner` field like `from`.
+The gate normalizes bot claims (NFKC, strip, case-insensitive `bot:` prefix and alias) and reads the
+`owner` field like `from`. Its call to the API bypasses any environment proxy and refuses every redirect.
 
 ## Artifacts and shas
 
 | Artifact | sha256 | Installed as |
 | --- | --- | --- |
-| `deploy/gate/rakazo-wake-gate.v12` (27,679 B) | `692b06fd7f3bc05207cfeae488204f186b54dacce874b517840b725d416bba69` | `/usr/local/bin/rakazo-wake-gate` (root:root 0755; forced command in the wakeops key) |
-| `bin/wake` | `0236bd571082be12fe96cbbc6d0fdc885c910b39fa7746fbf219ce70a310982c` | four copies: `/usr/local/bin/wake` on the host; `/home/rakazo/.local/bin/wake` in the team container; `~/.local/bin/wake` in the X Scout (`xscout`) and Accounts & Shopper (`accounts`) bot homes |
+| `deploy/gate/rakazo-wake-gate.v12` (29,098 B) | `d1854197772d97d5d356a34fffa76bb2a2ff24c7df7d5abf2776eeb279911fd4` | `/usr/local/bin/rakazo-wake-gate` (root:root 0755; forced command in the wakeops key) |
+| `bin/wake` | `8accca727b33551d6204b2bd3ab1aeb7ba6f7882a7d5067163bd9a5e4343aba4` | four copies: `/usr/local/bin/wake` on the host; `/home/rakazo/.local/bin/wake` in the team container; `~/.local/bin/wake` in the X Scout (`xscout`) and Accounts & Shopper (`accounts`) bot homes |
 | `bin/wake_config.py` | `66e39f11e6c534c72d9995f603db2ba1935b827893e310b305f687aac6d02d32` | five copies: `wake_config.py` beside each of the four `wake` copies (`/usr/local/bin/`, and `.local/bin/` in the team, X Scout and Accounts & Shopper homes), plus `/home/rakazo/.local/lib/wake/wake_config.py` in the team container |
 | Hivemind API: `apps/api/dist/index.js` after build | recorded at deploy; the live pre-state is `b21b9c6421f669582a639af39e19ac6799dc3057b30f9a67c75457cb9db1a76e` (8,949,186 B) | `apps/api/dist/index.js` in the API checkout, service `rakazo-api` |
 
@@ -53,7 +53,7 @@ swap; keep it short.
 
    This merge deploys the route before the gate exists. That window is harmless: the route is additive,
    loopback-only, and nothing calls it until the gate is installed. Through the public proxy the path falls
-   to `location /` (the web app, port 5173), so a `POST https://bots.bocchi.trade/internal/wake-sender`
+   to `location /` (the web app, port 5173), so a `POST https://<public-host>/internal/wake-sender`
    answers `404`; a `GET` answers `200` from the web app, so use `POST` for the check.
 2. **Gate.** Back up v11, copy v12 in, review it first with
    `bin/ops/wake-gate-check gate.v12 --selftest ... --harness ...` (the harness files stay on the
@@ -65,8 +65,8 @@ swap; keep it short.
    fails closed: refused, nothing written.
 3. **CLI.** Copy `bin/wake` and its sibling `bin/wake_config.py` into all four places (the host
    `/usr/local/bin/`, and `.local/bin/` in the team container, X Scout and Accounts & Shopper), then the
-   lib copy `/home/rakazo/.local/lib/wake/wake_config.py`. Both files matter in each place: the route is
-   in one, the blank-flag fix in the other. Do not start this step before step 2 is done on the host.
+   lib copy `/home/rakazo/.local/lib/wake/wake_config.py`. Both files matter in each place: `bin/wake` carries
+   the proof route, and `bin/wake_config.py` makes a blank `WAKE_SENDER_REQUIRED` read the file layer. Do not start this step before step 2 is done on the host.
 4. **Config.** Write `WAKE_SENDER_REQUIRED=1` into the file layer so a blank environment cannot
    switch it off: `/etc/wake/config.env` on the host, `~/.config/wake/config.env` in the team container
    home (that is the file the guest CLI reads; `/etc/wake` does not exist in the container).
@@ -140,6 +140,13 @@ refused either way, so do the three together.
 not part of this plan. No systemd unit references them (`sudo -n grep -rIl -e wake-cli -e ops/wake /etc/systemd /lib/systemd /usr/lib/systemd`
 prints nothing; without sudo one unit file, `llm-router.service`, is unreadable). They should be diffed
 before anyone touches them.
+
+Accepted limit: the host CLI, and any process on the host in group `wake`, writes the store without the
+gate, so it sits inside the trust boundary; the gate bounds the guest containers, not the host.
+
+Follow-up, its own card: the inbox append route (`inbox append` in the gate, `inbox_push` in `bin/wake`)
+also takes a `from` field that can claim a bot. It is out of scope for #611 and no test or route here
+changes it.
 
 ## What needs Joshua
 
