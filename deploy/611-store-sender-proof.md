@@ -1,6 +1,6 @@
 # Shipping the store-proven sender (#611)
 
-Status: nothing installed, nothing deployed, no restart. This is the plan the artifacts ship with.
+Status: executed on 2026-12-01. Gate v12, both CLI files and both config layers went in 13:34-13:35 PHT; the API carried #85 from 14:08. The step 1 checks and the end-to-end runs passed 14:11-14:13 (#611). The shas below are the ones installed and verified.
 
 The change moves the silent-sender check from the caller's environment to the store boundary: the
 SSH gate in front of `/var/lib/rakazo-wake/threads` refuses a record that claims a bot unless the
@@ -23,7 +23,7 @@ The gate normalizes bot claims (NFKC, strip, case-insensitive `bot:` prefix and 
 | `deploy/gate/rakazo-wake-gate.v12` (29,098 B) | `d1854197772d97d5d356a34fffa76bb2a2ff24c7df7d5abf2776eeb279911fd4` | `/usr/local/bin/rakazo-wake-gate` (root:root 0755; forced command in the wakeops key) |
 | `bin/wake` | `8accca727b33551d6204b2bd3ab1aeb7ba6f7882a7d5067163bd9a5e4343aba4` | four copies: `/usr/local/bin/wake` on the host; `/home/rakazo/.local/bin/wake` in the team container; `~/.local/bin/wake` in the X Scout (`xscout`) and Accounts & Shopper (`accounts`) bot homes |
 | `bin/wake_config.py` | `66e39f11e6c534c72d9995f603db2ba1935b827893e310b305f687aac6d02d32` | five copies: `wake_config.py` beside each of the four `wake` copies (`/usr/local/bin/`, and `.local/bin/` in the team, X Scout and Accounts & Shopper homes), plus `/home/rakazo/.local/lib/wake/wake_config.py` in the team container |
-| Hivemind API: `apps/api/dist/index.js` after build | recorded at deploy; the live pre-state is `b21b9c6421f669582a639af39e19ac6799dc3057b30f9a67c75457cb9db1a76e` (8,949,186 B) | `apps/api/dist/index.js` in the API checkout, service `rakazo-api` |
+| Hivemind API: `apps/api/dist/index.js` after build | as deployed 2026-12-01: `8bcd48df42c077b87a05d2dd4031c95db40cf29dc4693a21aec356503fe2177b` (8,950,865 B, built from `c24d3188`, the #85 merge); the live pre-state was `b21b9c6421f669582a639af39e19ac6799dc3057b30f9a67c75457cb9db1a76e` (8,949,186 B) | `apps/api/dist/index.js` in the API checkout, service `rakazo-api` |
 
 A CLI imports `wake_config` from its own directory (`sys.path.insert(0, dirname(realpath(__file__)))`),
 so each `wake` copy needs its sibling `wake_config.py`. The lib copy is not what the team `wake-mcp`
@@ -50,9 +50,19 @@ So the gate goes first, and every CLI copy comes after it.
 Bot silent sends are refused from step 2 until step 3 is on every copy. That window is the cost of the
 swap; keep it short.
 
-1. **API.** Merge the Hivemind PR (Anxiety471/Hivemind#84) and let CD deploy it. Verify, on the host:
-   `curl -sS -o /dev/null -w '%{http_code}\n' -X POST http://127.0.0.1:3100/internal/wake-sender -d '{}'`
-   answers `400` (not 404: 404 means the route is not live yet).
+1. **API.** Merge the Hivemind PR (Anxiety471/Hivemind#84) and let CD deploy it. Verify, on the host,
+   three answers from the loopback reader - a mounted route is not a working one:
+   - `-d '{}'` answers `400`: the route is live (404 means it is not deployed yet) and rejects an empty body.
+   - a real bot id plus that bot's sender token answers `200`: the reader resolves a secret and says the
+     token is the bot's. Read the pair from the host (registry `/var/lib/rakazo-wake/bots.tsv`, secret
+     `sender:<botId>`); never paste either into a ticket or a shell history.
+   - the same id with one character of the token changed answers `401`: it still refuses a wrong token.
+
+   Why all three: on 2026-12-01 Hivemind#84 shipped a reader that read `bots`/`secrets` through the
+   unscoped Prisma client while those tables are RLS-gated (#85). It answered `400` to `{}` and `401` to
+   every real sender, so a step 1 that only asked for the `400` went green on a route that could never
+   verify anyone. The `200` for a real bot is the only proof the reader works; the `401` is the proof it
+   still refuses a bad token.
 
    This merge deploys the route before the gate exists. That window is intentional and harmless: the route is additive,
    loopback-only, and nothing calls it until the gate is installed. Through the public proxy the path falls
