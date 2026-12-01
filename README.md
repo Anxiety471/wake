@@ -186,10 +186,11 @@ wake --ask engineer "why does CI fail on main?" --wait 180 # headless: block unt
 wake --ask engineer "..." --no-send                        # record the thread only (dry run)
 ```
 
-A `--no-send` run still appends the thread to the shared store, so on a host with
-`WAKE_SENDER_REQUIRED=1` a `bot:` label carries this run's sender proof exactly as `--silent`
-does, and is refused when this run holds no token or the proof does not stand. Human, skill and
-harness labels need no proof and are unaffected.
+A `--no-send` run still appends the thread to the shared store, so it carries this run's sender
+proof for a bot label exactly as `--silent` does. The CLI attaches the proof whenever the run holds a
+sender token and the record's `from` or `owner` claims a bot. On a host with `WAKE_SENDER_REQUIRED=1`
+the CLI also refuses a bot label locally when the run holds no token. Human, skill and harness labels
+need no proof and are unaffected.
 
 The tone follows the sender: a bot or skill wake carries `silent: true` in the payload plus one bracketed
 sentence at the end of `detail` asking the receiver to post no chat output and answer in the thread store,
@@ -286,12 +287,14 @@ and it takes one target bot: `--all`, `--update` and `--ping` are refused with i
 bulk silent send is a queue nobody reads.
 
 A silent record has to prove its sender. The gate that fronts the store refuses a record whose
-`from` claims a bot unless the append carries `v1 <botId>:<token>` on its first line: it
-resolves the alias in `from` through `bots.tsv`, requires the proof to name that same bot, and
-asks the API's loopback sender reader whether the token is that bot's. The proof is a route of its
-own, so a gate that predates it refuses the call instead of appending the proof, and the token
-never reaches the store. Blanking `WAKE_SENDER_REQUIRED` no longer helps a caller: an empty value
-reads as unset, so the file layer decides, and the gate refuses the unproven record either way
+`from` or `owner` claims a bot unless the append carries `v1 <botId>:<token>` on its first line: it
+resolves the claimed alias through `bots.tsv`, requires the proof to name that same bot, and asks the
+API's loopback sender reader whether the token is that bot's. A bot label is read the same way
+everywhere: NFKC-normalized, stripped, `bot:` case-insensitive, alias case-insensitive, so `Bot:engineer`
+or a fullwidth colon is still a bot claim, and `owner` is checked like `from`. The CLI attaches the proof
+whenever the run holds a token, so `WAKE_SENDER_REQUIRED` unset or `0` does not switch the check off: the
+gate refuses an unproven bot claim either way. The proof is a route of its own, so a gate that predates it
+refuses the call instead of appending the proof, and the token never reaches the store
 ([#611](https://github.com/Anxiety471/wake/issues/611)).
 
 Use a loud wake when the bot must act now, and accept that its run may post a line in its chat.
