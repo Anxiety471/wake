@@ -776,8 +776,8 @@ def audit_file():
 
 def audit(cmd, source, text, tid="", bot="", rc=0, extra=None):
     """One line per ask, reply, send and refusal, so a refusal leaves a trace instead of looking like a
-    delivered answer. extra carries a send's receipt (the API's messageId and seq), the part that turns
-    the line from a hint into local proof of that send."""
+    delivered answer. extra carries a delivered send's or reply's receipt (the API's messageId and seq),
+    the part that turns the line from a hint into local proof of that send or reply."""
     try:
         with open(audit_file(), "a") as f:
             row = {
@@ -805,17 +805,17 @@ def receipt_of(body):
     """The API's receipt for a delivered wake: its messageId and seq, when the body carries them.
 
     Parsed defensively and left empty on anything else, so an API that answers without a receipt still
-    writes the send line, just without one.
+    writes the send line, just without one. A caller that already holds the parsed answer passes it in:
+    the reply route hands its 201 body back as a dict, and re-encoding it only to parse it again would
+    be a second place for the shape to drift (#293).
     """
     try:
-        answer = json.loads(body)
+        answer = json.loads(body) if isinstance(body, (str, bytes)) else body
     except (TypeError, ValueError):
         return {}
     if not isinstance(answer, dict):
         return {}
-    return {
-        k: answer[k] for k in ("messageId", "seq") if isinstance(answer.get(k), (str, int)) and answer[k] is not None
-    }
+    return {k: answer[k] for k in ("messageId", "seq") if isinstance(answer.get(k), (str, int)) and answer[k] != ""}
 
 
 def send_audit(cmd, source, bot, ref, text, rc=0, extra=None):
@@ -1529,10 +1529,22 @@ def reply(tid, text, source, notify, force, silent=False, notify_explicit=False,
             status, answer = api_reply(tid, text)
             if status is not None:
                 if status == 201:
-                    seq = answer.get("seq", "?") if isinstance(answer, dict) else "?"
+                    # The receipt is the citation: a seq counts inside one thread only, so the line
+                    # names the message id beside it, and the audit row keeps both (#293).
+                    receipt = receipt_of(answer)
+                    seq = receipt.get("seq", "?")
                     unrung = undelivered_rings(answer)
-                    audit("reply", source, text, tid, "api", 0, {"undelivered": unrung} if unrung else None)
-                    print(f"replied on thread {tid} through the wake API (seq {seq}): {text}")
+                    audit(
+                        "reply",
+                        source,
+                        text,
+                        tid,
+                        "api",
+                        0,
+                        dict(receipt, undelivered=unrung) if unrung else receipt,
+                    )
+                    shown = f"message {receipt['messageId']}, seq {seq}" if "messageId" in receipt else f"seq {seq}"
+                    print(f"replied on thread {tid} through the wake API ({shown}): {text}")
                     for d in unrung:
                         print(
                             f"note: the API stored the reply but did not wake {d['agent']} ({d['reason']}): no run started"

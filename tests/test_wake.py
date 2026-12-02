@@ -115,6 +115,8 @@ class FakeWakeApi:
         self.mint_threads = None  # a list of thread ids to hand out in turn
         self.mint_truncate = False  # answer with a body shorter than its Content-Length
         self.report = {}  # uuid -> the `wake` field a 201 answer carries (the doorbell report)
+        self.omit_receipt = set()  # uuids whose 201 answer carries no messageId (an older API)
+        self.blank_receipt = set()  # uuids whose 201 answer carries an empty messageId
         outer = self
 
         class Handler(BaseHTTPRequestHandler):
@@ -176,6 +178,10 @@ class FakeWakeApi:
                     }
                     if tid in outer.report:
                         payload["wake"] = outer.report[tid]
+                    if tid in outer.omit_receipt:
+                        payload.pop("messageId", None)
+                    if tid in outer.blank_receipt:
+                        payload["messageId"] = ""
                 else:
                     payload = {"error": outer.error.get(tid, "refused")}
                 self._answer(code, payload)
@@ -1641,12 +1647,45 @@ class ApiThreadReplyTests(WakeTestCase):
     def test_reply_to_an_api_thread_posts_the_answer(self):
         r = self.wake("--reply", self.UUID, "the answer", env=self.api_env())
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertIn("seq 2", r.stdout)
+        self.assertIn("message message-2, seq 2", r.stdout)
         [req] = self.api.requests
         self.assertEqual(req["thread"], self.UUID)
         self.assertEqual(req["headers"]["Authorization"], "Bearer bob-agent-token")
         self.assertEqual(req["headers"]["User-Agent"], "wake-cli/" + wake_config.VERSION)
         self.assertEqual(req["json"], {"body": "the answer"})
+
+    def test_the_reply_line_carries_the_message_id_beside_the_seq(self):
+        """#293: a seq is a position inside one thread, so two threads share the number. The line
+        names the message id the API assigned, which is unambiguous on its own, and the audit row
+        keeps both, so a later citation can quote either form."""
+        r = self.wake("--reply", self.UUID, "the answer", env=self.api_env())
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("message message-2, seq 2", r.stdout)
+        [row] = self.audit()
+        self.assertEqual(row["messageId"], "message-2")
+        self.assertEqual(row["seq"], 2)
+        self.assertEqual(row["thread"], self.UUID)
+
+    def test_a_201_without_a_message_id_still_prints_one_clean_line(self):
+        """The route requires a messageId today, but a CLI talks to whatever API answers: an older
+        one that returns only a seq must not leave an empty id in the line."""
+        self.api.omit_receipt.add(self.UUID)
+        r = self.wake("--reply", self.UUID, "the answer", env=self.api_env())
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("(seq 2)", r.stdout)
+        self.assertNotIn("message ", r.stdout)
+        [row] = self.audit()
+        self.assertNotIn("messageId", row)
+
+    def test_an_empty_message_id_is_not_printed_as_an_id(self):
+        """An API that answers an empty messageId must not turn the line into "message , seq 2"."""
+        self.api.blank_receipt.add(self.UUID)
+        r = self.wake("--reply", self.UUID, "the answer", env=self.api_env())
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("(seq 2)", r.stdout)
+        self.assertNotIn("message ,", r.stdout)
+        [row] = self.audit()
+        self.assertNotIn("messageId", row)
 
     def test_reply_with_the_thread_reply_token_needs_no_agent_token(self):
         """#93: the bot a doorbell woke holds no agent token. The payload's reply token is its
@@ -1659,7 +1698,7 @@ class ApiThreadReplyTests(WakeTestCase):
         }
         r = self.wake("--reply", self.UUID, "the answer", env=env)
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertIn("seq 2", r.stdout)
+        self.assertIn("message message-2, seq 2", r.stdout)
         [req] = self.api.requests
         headers = {k.lower(): v for k, v in req["headers"].items()}
         self.assertEqual(headers["x-wake-reply-token"], "thread-token-abc")

@@ -346,6 +346,14 @@ The version lives in `bin/wake_config.py` (`VERSION`) and is sent as `User-Agent
   ([#22](https://github.com/Anxiety471/wake/issues/22)).
 
 ### Fixed
+- **A reply line names the message it created (#293).** A `seq` is a position inside one thread, so
+  two threads share every number and a seq quoted on its own cannot be looked up. `wake --reply` to
+  an API thread printed only the seq; the line now reads
+  `replied on thread <id> through the wake API (message <messageId>, seq <seq>)`, and the reply's
+  audit row keeps the same `messageId` and `seq`. An API that answers without a `messageId`, or with
+  an empty one, still gets one clean line, just with the seq alone. `docs/protocol.md` states the
+  citation rule and `docs/agent-skill/SKILL.md` tells an agent to quote the id
+  ([#293](https://github.com/Anxiety471/wake/issues/293)).
 
 - **A bot's API reply carries its sender proof, so the ring is delivered (#582).** `bin/wake
   --reply` on a thread the API opened posts to `POST /threads/:id/reply` with its agent token or

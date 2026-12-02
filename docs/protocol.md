@@ -54,6 +54,19 @@ Responses: any 2xx is success and the first 200 bytes of the body are printed. `
 
 A bot label is read the same way by the CLI and the gate: NFKC-normalized (a fullwidth colon or letter is the same label), stripped, the `bot:` prefix compared case-insensitively, and the alias matched to `bots.tsv` case-insensitively. A record names a bot when either its `from` or its `owner` does. The CLI attaches the proof whenever this run holds one and the record names a bot, whatever `WAKE_SENDER_REQUIRED` says. A host that requires a proven sender says so with `WAKE_SENDER_REQUIRED=1` in the CLI's settings (the platform also exports it into every command of a bot's run): there the CLI refuses locally when this run holds no token. With the flag unset or `0`, a record that names a bot and has no proof is refused by the store instead, and nothing is written. The store refuses a record when a bot label has no proof, or when the proof names a different bot than a label in `from` or `owner`, or when the API does not accept the token. `human:`, `skill:` and `harness:` labels name no bot, need no proof, and still queue, because that trust is what the store has always meant for a local shell. A blank `WAKE_SENDER_REQUIRED=` in the caller's own environment reads as unset, so the file layer answers, and `0` no longer switches the store check off (#611).
 
+## Receipts: citing one message
+
+A delivered send or reply answers with `threadId`, `messageId`, `seq` and `createdAt`. `messageId`
+names one message and is unique on its own. `seq` is that message's position inside its thread (the
+store's unique key is `(thread, seq)`), so every thread starts again at a low number and a bare seq
+does not identify anything: quote the `messageId` alone, or the `threadId` and `seq` together.
+Order messages that came from different threads by `createdAt`, never by seq.
+
+`wake --reply` to an API thread prints that receipt - `replied on thread <id> through the wake API
+(message <messageId>, seq <seq>)` - and writes the same `messageId` and `seq` into its audit row, so a
+report can cite either the line or the audit. An answer written to the local thread store has no API
+receipt, and its line names the thread instead.
+
 ## Registry: `bots.tsv`
 
 Tab-separated, 4 or 5 columns, other lines ignored:
