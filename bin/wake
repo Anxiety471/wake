@@ -3,6 +3,7 @@
 import argparse
 import datetime
 import hashlib
+import http.client
 import json
 import os
 import random
@@ -940,7 +941,11 @@ def send(b, source, event, level, detail, ref, force=False, quiet=False, silent=
         payload.pop("replyToken", None)
         payload["ref"] = plain_ref
         payload["detail"] = plain_detail
-    idem = hashlib.sha256(f"{b['id']}|{source}|{event}|{detail}|{int(time.time() // 600)}".encode()).hexdigest()[:32]
+    # The key is built from the caller's detail, never the minted hint: a retry within the
+    # window must collapse to the same delivery even though it mints a new thread id.
+    idem = hashlib.sha256(f"{b['id']}|{source}|{event}|{plain_detail}|{int(time.time() // 600)}".encode()).hexdigest()[
+        :32
+    ]
     req = urllib.request.Request(
         f"{BASE}/{b['id']}/webhook",
         data=json.dumps(payload).encode(),
@@ -1196,7 +1201,9 @@ def mint_reply_token(b, message, proof):
     try:
         with NO_REDIRECT.open(req, timeout=5) as r:
             answer = json.loads(r.read().decode() or "{}")
-    except (urllib.error.URLError, OSError, ValueError):
+    except (urllib.error.URLError, http.client.HTTPException, OSError, ValueError):
+        # A truncated or garbled answer is an HTTPException, not an OSError: a wake must never
+        # die on the optional mint, so every way this call can fail reads as "no token".
         return None
     if not isinstance(answer, dict):
         return None

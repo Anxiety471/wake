@@ -112,6 +112,8 @@ class FakeWakeApi:
         self.mint_thread = "0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0"
         self.mint_token = "mint-reply-token-0123456789abcdef"
         self.mint_payload = None  # a 201 body to use instead, e.g. a malformed answer
+        self.mint_threads = None  # a list of thread ids to hand out in turn
+        self.mint_truncate = False  # answer with a body shorter than its Content-Length
         self.report = {}  # uuid -> the `wake` field a 201 answer carries (the doorbell report)
         outer = self
 
@@ -135,11 +137,20 @@ class FakeWakeApi:
                             "json": json.loads(body or b"{}"),
                         }
                     )
+                    if outer.mint_truncate:
+                        self.send_response(201)
+                        self.send_header("Content-Type", "application/json")
+                        self.send_header("Content-Length", "200")
+                        self.end_headers()
+                        self.wfile.write(b'{"threadId":')
+                        self.close_connection = True
+                        return
+                    thread_id = outer.mint_threads.pop(0) if outer.mint_threads else outer.mint_thread
                     if outer.mint_status == 201 and outer.mint_payload is not None:
                         payload = outer.mint_payload
                     elif outer.mint_status == 201:
                         payload = {
-                            "threadId": outer.mint_thread,
+                            "threadId": thread_id,
                             "messageId": "message-1",
                             "seq": 1,
                             "createdAt": "2026-11-16T04:00:00+08:00",
@@ -540,6 +551,30 @@ class SenderTokenTests(WakeTestCase):
         [req] = self.hook.requests
         self.assertNotIn("replyToken", req["json"])
         self.assertEqual(req["json"]["ref"], "")
+
+    def test_a_truncated_mint_answer_does_not_lose_the_wake(self):
+        """A short body is an http.client.IncompleteRead, not an OSError: the wake must still go."""
+        self.put_key("bot-coordinator-0001")
+        self.api.mint_truncate = True
+        r = self.wake("coordinator", "hi", env=self.mint_env())
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertNotIn("Traceback", r.stderr)
+        [req] = self.hook.requests
+        self.assertNotIn("replyToken", req["json"])
+
+    def test_the_idempotency_key_does_not_change_with_the_minted_thread(self):
+        """A retry within the window must collapse to one delivery, so the key ignores the hint."""
+        self.put_key("bot-coordinator-0001")
+        self.api.mint_threads = [
+            "11111111-1111-4111-8111-111111111111",
+            "22222222-2222-4222-8222-222222222222",
+        ]
+        first = self.wake("coordinator", "same text", env=self.mint_env())
+        second = self.wake("coordinator", "same text", env=self.mint_env())
+        self.assertEqual((first.returncode, second.returncode), (0, 0), first.stderr + second.stderr)
+        one, two = self.hook.requests
+        self.assertNotEqual(one["json"]["ref"], two["json"]["ref"])
+        self.assertEqual(one["headers"]["Idempotency-Key"], two["headers"]["Idempotency-Key"])
 
     def test_a_thread_ref_keeps_its_own_reply_hint(self):
         """An ask already tells the recipient how to answer its local thread; the minted token
