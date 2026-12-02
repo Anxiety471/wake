@@ -5,6 +5,7 @@ import { afterAll, beforeAll, beforeEach, expect, test } from 'bun:test';
 import { buildApp } from './app.js';
 import { parseDoorbell } from './doorbell.js';
 import {
+  httpSenderVerifier,
   SenderVerifyUnavailable,
   type SenderVerifier,
 } from './sender-verify.js';
@@ -254,4 +255,87 @@ test('the mint cap is per sender and recipient', async () => {
   } finally {
     await capped.close();
   }
+});
+
+async function listen(server: Server): Promise<number> {
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  return (server.address() as AddressInfo).port;
+}
+
+test('the loopback reader tells a refusal apart from a broken reader', async () => {
+  const statuses: Record<string, number> = {
+    '/ok': 200,
+    '/bad-claim': 400,
+    '/refused': 401,
+    '/not-there': 404,
+    '/down': 503,
+  };
+  const reader = createServer((request, response) => {
+    const status = statuses[request.url ?? ''] ?? 500;
+    response.writeHead(status, { 'content-type': 'application/json' });
+    response.end(
+      status === 200 ? '{"botId":"' + SENDER_BOT_ID + '"}' : '{"ok":false}',
+    );
+  });
+  const base = 'http://127.0.0.1:' + String(await listen(reader));
+  const outcome = async (path: string): Promise<string> => {
+    try {
+      const verified = await httpSenderVerifier(base + path)({
+        botId: SENDER_BOT_ID,
+        token: GOOD_TOKEN,
+      });
+      return verified === null ? 'refused' : 'verified';
+    } catch (error) {
+      if (error instanceof SenderVerifyUnavailable) {
+        return 'unavailable';
+      }
+      throw error;
+    }
+  };
+  try {
+    expect(await outcome('/ok')).toBe('verified');
+    expect(await outcome('/bad-claim')).toBe('refused');
+    expect(await outcome('/refused')).toBe('refused');
+    // A 404 is what the loopback reader answers a proxied request, so it and
+    // every other status mean "not reachable as configured", never "bad proof".
+    expect(await outcome('/not-there')).toBe('unavailable');
+    expect(await outcome('/down')).toBe('unavailable');
+  } finally {
+    await new Promise<void>((resolve) => reader.close(() => resolve()));
+  }
+});
+
+test('a redirect never carries the proof to the host it names', async () => {
+  const hops: string[] = [];
+  const sink = createServer((request, response) => {
+    hops.push(request.url ?? '');
+    response.writeHead(200, { 'content-type': 'application/json' });
+    response.end('{"botId":"' + SENDER_BOT_ID + '"}');
+  });
+  const sinkPort = await listen(sink);
+  const redirect = createServer((request, response) => {
+    hops.push(request.url ?? '');
+    response.writeHead(307, {
+      location:
+        'http://127.0.0.1:' + String(sinkPort) + '/internal/wake-sender',
+    });
+    response.end();
+  });
+  const base = 'http://127.0.0.1:' + String(await listen(redirect));
+  let caught: unknown;
+  try {
+    await httpSenderVerifier(base + '/internal/wake-sender')({
+      botId: SENDER_BOT_ID,
+      token: GOOD_TOKEN,
+    });
+  } catch (error) {
+    caught = error;
+  } finally {
+    await new Promise<void>((resolve) => redirect.close(() => resolve()));
+    await new Promise<void>((resolve) => sink.close(() => resolve()));
+  }
+  expect(caught).toBeInstanceOf(SenderVerifyUnavailable);
+  // Only the redirecting reader was asked: a 307 keeps the body, so following
+  // it would hand the proof to whichever host the header named.
+  expect(hops).toHaveLength(1);
 });

@@ -59,6 +59,10 @@ export function httpSenderVerifier(url: string): SenderVerifier {
           'user-agent': 'wake-api',
         },
         body: JSON.stringify({ botId, token }),
+        // A redirect would carry the proof - a secret - to whatever host it
+        // names, and a loopback reader never answers one. Refuse it as a
+        // misconfiguration, not as a refusal: the token must not travel twice.
+        redirect: 'error',
         signal: AbortSignal.timeout(VERIFY_TIMEOUT_MS),
       });
     } catch {
@@ -76,14 +80,12 @@ export function httpSenderVerifier(url: string): SenderVerifier {
       }
       return null;
     }
-    // 401 is a refused proof. 400 and 404 mean Rakazo would not take the
-    // request at all (a malformed claim, or a call that did not arrive over
-    // loopback), which is still a refusal as far as the caller is concerned.
-    if (
-      response.status === 400 ||
-      response.status === 401 ||
-      response.status === 404
-    ) {
+    // 401 is a refused proof and 400 a claim Rakazo would not read. A 404 is
+    // how its loopback reader answers a request that arrived through the public
+    // proxy, so it, and every other status, says the reader is not reachable
+    // the way this build expects: report that as unavailable instead of
+    // teaching the caller that its proof is bad.
+    if (response.status === 400 || response.status === 401) {
       return null;
     }
     throw new SenderVerifyUnavailable(

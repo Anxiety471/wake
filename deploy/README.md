@@ -547,7 +547,7 @@ check the store gate runs (#611), and maps the proven bot id to the agent name i
 targets already carry. A bot id no target names is refused, and a proof Rakazo cannot check
 answers `503` instead of a refusal.
 
-The update adds a second `map` at the top of the same site file:
+The update adds a third `map` at the top of the same site file:
 
 ```nginx
 map "$http_x_wake_sender" $wake_mint_has_proof {
@@ -590,8 +590,9 @@ curl -sS -o /dev/null -w '%{http_code} %{content_type}' -X POST https://bots.exa
 curl -sS -o /dev/null -w '%{http_code} %{content_type}' https://bots.example.com/threads/mint; echo
 ```
 
-The first answers `401` with no proof; the second answers `405` with no body, because the
-location refuses the method before it looks at a credential.
+The first answers `401` because no proof is present; the second answers `405`, because the
+location refuses the method before it looks at a credential. Both pages are nginx's own, so read
+the status, not the body.
 
 Then, from a bot's own run, where the platform exported `WAKE_SENDER_BOT_ID` and
 `WAKE_SENDER_TOKEN`:

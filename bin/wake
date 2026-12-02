@@ -901,6 +901,8 @@ def send(b, source, event, level, detail, ref, force=False, quiet=False, silent=
     # mint cannot spend - no API, an API without the route, a refused proof - leaves the wake
     # exactly as it was: a tokenless wake is late, a lost wake is gone.
     minted = mint_reply_token(b, message, sender_header) if sender_header else None
+    plain_detail = detail
+    plain_ref = ref
     if minted:
         thread_id, reply_token = minted
         payload_extra = {"threadId": thread_id, "replyToken": reply_token}
@@ -930,6 +932,14 @@ def send(b, source, event, level, detail, ref, force=False, quiet=False, silent=
     if len(json.dumps(payload).encode()) > PAYLOAD_MAX:
         # The chip is display text and the receiver falls back to `detail`; a lost wake is worse.
         payload.pop("message", None)
+    if payload.get("replyToken") and len(json.dumps(payload).encode()) > PAYLOAD_MAX:
+        # The token goes last: a tokenless wake is only late, while one the receiver
+        # refuses for size is gone. The ref and the hint go back with it, so nothing
+        # in the payload names a thread the recipient holds no credential for.
+        payload.pop("threadId", None)
+        payload.pop("replyToken", None)
+        payload["ref"] = plain_ref
+        payload["detail"] = plain_detail
     idem = hashlib.sha256(f"{b['id']}|{source}|{event}|{detail}|{int(time.time() // 600)}".encode()).hexdigest()[:32]
     req = urllib.request.Request(
         f"{BASE}/{b['id']}/webhook",
