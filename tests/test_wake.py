@@ -116,6 +116,7 @@ class FakeWakeApi:
         self.mint_truncate = False  # answer with a body shorter than its Content-Length
         self.report = {}  # uuid -> the `wake` field a 201 answer carries (the doorbell report)
         self.omit_receipt = set()  # uuids whose 201 answer carries no messageId (an older API)
+        self.blank_receipt = set()  # uuids whose 201 answer carries an empty messageId
         outer = self
 
         class Handler(BaseHTTPRequestHandler):
@@ -179,6 +180,8 @@ class FakeWakeApi:
                         payload["wake"] = outer.report[tid]
                     if tid in outer.omit_receipt:
                         payload.pop("messageId", None)
+                    if tid in outer.blank_receipt:
+                        payload["messageId"] = ""
                 else:
                     payload = {"error": outer.error.get(tid, "refused")}
                 self._answer(code, payload)
@@ -1671,6 +1674,16 @@ class ApiThreadReplyTests(WakeTestCase):
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertIn("(seq 2)", r.stdout)
         self.assertNotIn("message ", r.stdout)
+        [row] = self.audit()
+        self.assertNotIn("messageId", row)
+
+    def test_an_empty_message_id_is_not_printed_as_an_id(self):
+        """An API that answers an empty messageId must not turn the line into "message , seq 2"."""
+        self.api.blank_receipt.add(self.UUID)
+        r = self.wake("--reply", self.UUID, "the answer", env=self.api_env())
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("(seq 2)", r.stdout)
+        self.assertNotIn("message ,", r.stdout)
         [row] = self.audit()
         self.assertNotIn("messageId", row)
 
