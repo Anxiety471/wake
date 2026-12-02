@@ -31,7 +31,16 @@ import { MCP_AGENT_NAME, registerOperatorRoutes } from './operator.js';
 import { inboxLimit, parseCursor, UUID_PATTERN } from './paging.js';
 import { pgField } from './pg.js';
 import { resolveRecipient } from './recipients.js';
-import { DEFAULT_THREAD_TTL_HOURS, registerThreadRoutes } from './threads.js';
+import {
+  DEFAULT_SENDER_VERIFY_URL,
+  httpSenderVerifier,
+  type SenderVerifier,
+} from './sender-verify.js';
+import {
+  DEFAULT_THREAD_TTL_HOURS,
+  registerMintRoute,
+  registerThreadRoutes,
+} from './threads.js';
 import { isoTime } from './time.js';
 import { generateToken, hashToken, secretsEqual } from './token.js';
 
@@ -141,6 +150,9 @@ export type BuildAppOptions = {
   threadTtlHours?: number | null;
   doorbell?: DoorbellConfig | null;
   mcp?: McpConfig | null;
+  senderVerifyUrl?: string;
+  // A test injects its own verifier; the server always uses the loopback call.
+  senderVerify?: SenderVerifier;
 };
 
 type RegisterBody = {
@@ -360,6 +372,9 @@ export function buildApp(databaseUrl: string, options?: BuildAppOptions) {
   const mcp = options?.mcp ?? null;
   const dashboardSecret = options?.dashboardSecret;
   const doorbell = options?.doorbell ?? null;
+  const verifySender =
+    options?.senderVerify ??
+    httpSenderVerifier(options?.senderVerifyUrl ?? DEFAULT_SENDER_VERIFY_URL);
   const threadTtlHours =
     options?.threadTtlHours === undefined
       ? DEFAULT_THREAD_TTL_HOURS
@@ -1354,6 +1369,12 @@ export function buildApp(databaseUrl: string, options?: BuildAppOptions) {
         config: mcp,
       });
     }
+  });
+
+  registerMintRoute(app, pool, {
+    ttlHours: threadTtlHours,
+    doorbell,
+    verifySender,
   });
 
   registerOperatorRoutes(

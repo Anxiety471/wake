@@ -4,6 +4,7 @@ import {
   encodeSearchCursor,
   parseSearchCursor,
   type CreatedThread,
+  type MintedThread,
   type ThreadDetail,
   type ThreadKind,
   type ThreadMessage,
@@ -15,7 +16,9 @@ import {
 } from '@wake/shared';
 import { caller, type AuthenticatedAgent } from './auth.js';
 import {
+  capKey,
   notifyMessage,
+  senderHeaderOf,
   senderProofFor,
   wakeReportSchema,
   type DoorbellConfig,
@@ -23,6 +26,10 @@ import {
 import { ConfigError } from './options.js';
 import { inboxLimit, UUID_PATTERN } from './paging.js';
 import { resolveRecipient } from './recipients.js';
+import {
+  SenderVerifyUnavailable,
+  type SenderVerifier,
+} from './sender-verify.js';
 import { isoTime } from './time.js';
 import { generateToken, hashToken } from './token.js';
 
@@ -446,6 +453,76 @@ async function postMessage(
   return result.rows[0] ?? null;
 }
 
+export type NewThread = {
+  threadId: string;
+  messageId: string;
+  seq: number;
+  createdAt: string;
+  // The plaintext token exists only in this return value; the row keeps its
+  // sha256. POST /threads ships it in the doorbell payload, and the mint route
+  // hands it back to the sender that delivers its own wake (#93, #741).
+  replyToken: string;
+};
+
+export async function createThread(
+  pool: Pool,
+  input: {
+    senderId: string;
+    recipientId: string;
+    body: string;
+    kind: ThreadKind;
+    ttlHours: number | null;
+  },
+): Promise<NewThread> {
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+    const replyToken = generateToken();
+    const created = await client.query<{ id: string }>(
+      `INSERT INTO threads (kind, created_by, reply_token_hash, reply_token_expires_at)
+       VALUES ($1, $2, $3,
+               CASE
+                 WHEN $4::integer IS NULL THEN NULL
+                 ELSE clock_timestamp() + make_interval(hours => $4)
+               END)
+       RETURNING id`,
+      [input.kind, input.senderId, hashToken(replyToken), input.ttlHours],
+    );
+    const threadId = created.rows[0]?.id;
+    if (threadId === undefined) {
+      throw new Error('expected a thread id');
+    }
+    await client.query(
+      `INSERT INTO thread_participants (thread_id, agent_id)
+       VALUES ($1::uuid, $2::uuid), ($1::uuid, $3::uuid)`,
+      [threadId, input.senderId, input.recipientId],
+    );
+    const posted = await postMessage(client, {
+      threadId,
+      fromId: input.senderId,
+      toId: input.recipientId,
+      body: input.body,
+      ttlHours: input.ttlHours,
+    });
+    if (posted === null) {
+      throw new Error('thread message was not stored');
+    }
+    await client.query('COMMIT');
+    return {
+      threadId,
+      messageId: posted.id,
+      seq: posted.thread_seq,
+      createdAt: isoTime(posted.created_at) ?? '',
+      replyToken,
+    };
+  } catch (error) {
+    await client.query('ROLLBACK').catch(() => undefined);
+    throw error;
+  } finally {
+    client.release();
+  }
+}
+
 async function loadThreadState(
   pool: Pool,
   threadId: string,
@@ -544,93 +621,43 @@ export function registerThreadRoutes(
       if (recipient.id === null) {
         return reply.code(400).send({ error: 'invalid request' });
       }
-      const client = await pool.connect();
-      let released = false;
-      const releaseClient = (): void => {
-        if (!released) {
-          released = true;
-          client.release();
-        }
-      };
-      try {
-        await client.query('BEGIN');
-        // The bot this asks may hold no agent token (#93), so the thread carries
-        // one reply token instead: only its sha256 is stored, and the plaintext
-        // travels once, inside this recipient's doorbell payload.
-        const replyToken = generateToken();
-        const created = await client.query<{ id: string }>(
-          `INSERT INTO threads (kind, created_by, reply_token_hash, reply_token_expires_at)
-           VALUES ($1, $2, $3,
-                   CASE
-                     WHEN $4::integer IS NULL THEN NULL
-                     ELSE clock_timestamp() + make_interval(hours => $4)
-                   END)
-           RETURNING id`,
-          [kind, sender.id, hashToken(replyToken), ttlHours],
-        );
-        const threadId = created.rows[0]?.id;
-        if (threadId === undefined) {
-          throw new Error('expected a thread id');
-        }
-        await client.query(
-          `INSERT INTO thread_participants (thread_id, agent_id)
-           VALUES ($1::uuid, $2::uuid), ($1::uuid, $3::uuid)`,
-          [threadId, sender.id, recipient.id],
-        );
-        const posted = await postMessage(client, {
-          threadId,
-          fromId: sender.id,
-          toId: recipient.id,
+      const created = await createThread(pool, {
+        senderId: sender.id,
+        recipientId: recipient.id,
+        body,
+        kind,
+        ttlHours,
+      });
+      // createThread has already returned its client to the pool, so the ring
+      // cannot wait out a full pool behind this ask.
+      const wake = await notifyMessage(
+        pool,
+        doorbell,
+        {
+          messageId: created.messageId,
+          from: sender.name,
+          fromKind: sender.kind,
+          senderHeader: senderProofFor(
+            doorbell,
+            sender,
+            request.headers['x-wake-sender'],
+            request.log,
+          ),
           body,
-          ttlHours,
-        });
-        if (posted === null) {
-          throw new Error('thread message was not stored');
-        }
-        await client.query('COMMIT');
-        // Release before ringing. notifyMessage reads the receipts over the pool,
-        // so holding this client makes every ask in a full pool wait out the
-        // connect timeout: the ring is skipped and the report says nobody had a
-        // target while the wake is gone.
-        releaseClient();
-        const wake = await notifyMessage(
-          pool,
-          doorbell,
-          {
-            messageId: posted.id,
-            from: sender.name,
-            fromKind: sender.kind,
-            senderHeader: senderProofFor(
-              doorbell,
-              sender,
-              request.headers['x-wake-sender'],
-              request.log,
-            ),
-            body,
-            event: 'request',
-            threadId,
-            replyToken,
-          },
-          request.log,
-        );
-        const payload: CreatedThread = {
-          threadId,
-          messageId: posted.id,
-          seq: posted.thread_seq,
-          createdAt: isoTime(posted.created_at) ?? '',
-          wake,
-        };
-        return reply.code(201).send(payload);
-      } catch (error) {
-        // A failure after COMMIT has nothing to roll back, and the client is
-        // already back in the pool.
-        if (!released) {
-          await client.query('ROLLBACK').catch(() => undefined);
-        }
-        throw error;
-      } finally {
-        releaseClient();
-      }
+          event: 'request',
+          threadId: created.threadId,
+          replyToken: created.replyToken,
+        },
+        request.log,
+      );
+      const payload: CreatedThread = {
+        threadId: created.threadId,
+        messageId: created.messageId,
+        seq: created.seq,
+        createdAt: created.createdAt,
+        wake,
+      };
+      return reply.code(201).send(payload);
     },
   );
 
@@ -1035,6 +1062,151 @@ export function registerThreadRoutes(
         readSeq: row.last_read_seq,
       };
       return payload;
+    },
+  );
+}
+
+const mintedSchema = {
+  type: 'object',
+  additionalProperties: false,
+  required: ['threadId', 'messageId', 'seq', 'createdAt', 'replyToken'],
+  properties: {
+    threadId: { type: 'string' },
+    messageId: { type: 'string' },
+    seq: { type: 'integer' },
+    createdAt: { type: 'string' },
+    replyToken: { type: 'string' },
+  },
+} as const;
+
+export type MintOptions = {
+  ttlHours?: number | null;
+  doorbell?: DoorbellConfig | null;
+  verifySender: SenderVerifier;
+};
+
+// A CLI wake rings Rakazo itself, so this route mints the thread and its reply
+// token without ringing: the caller carries the token in its own payload, and
+// the woken run answers on the thread (#741). It is the one thread route a bot
+// reaches without an agent token, so the proof is the whole gate: a caller that
+// cannot name a bot Rakazo proves can never open a thread here.
+export function registerMintRoute(
+  app: FastifyInstance,
+  pool: Pool,
+  options: MintOptions,
+): void {
+  const ttlHours =
+    options.ttlHours === undefined
+      ? DEFAULT_THREAD_TTL_HOURS
+      : options.ttlHours;
+  const doorbell = options.doorbell ?? null;
+
+  app.post<{ Body: { to: string; body: string } }>(
+    '/threads/mint',
+    {
+      schema: {
+        body: {
+          type: 'object',
+          additionalProperties: false,
+          required: ['to', 'body'],
+          properties: {
+            to: { type: 'string', minLength: 1, maxLength: 64 },
+            body: { type: 'string', minLength: 1, maxLength: MAX_BODY_BYTES },
+          },
+        },
+        response: { 201: mintedSchema },
+      },
+    },
+    async (request, reply) => {
+      const header = senderHeaderOf(request.headers['x-wake-sender']);
+      if (header === undefined) {
+        return reply.code(401).send({ error: 'unauthorized' });
+      }
+      const colon = header.indexOf(':');
+      const claim = {
+        botId: header.slice(0, colon),
+        token: header.slice(colon + 1),
+      };
+      let verified: string | null;
+      try {
+        verified = await options.verifySender(claim);
+      } catch (error) {
+        if (error instanceof SenderVerifyUnavailable) {
+          request.log.warn(
+            { error: error.message },
+            'sender verification unavailable',
+          );
+          return reply
+            .code(503)
+            .send({ error: 'sender verification unavailable' });
+        }
+        throw error;
+      }
+      if (verified === null || verified !== claim.botId) {
+        return reply.code(401).send({ error: 'unauthorized' });
+      }
+      // The proof says which Rakazo bot called. The doorbell targets are the
+      // one place this API already records that bot id against an agent name.
+      const agentName =
+        doorbell === null
+          ? undefined
+          : [...doorbell.targets].find(
+              ([, target]) => target.botId === verified,
+            )?.[0];
+      if (agentName === undefined) {
+        return reply.code(403).send({ error: 'unknown bot' });
+      }
+      const result = await pool.query<{
+        id: string;
+        name: string;
+        kind: string;
+      }>('SELECT id, name, kind FROM agents WHERE lower(name) = $1', [
+        agentName,
+      ]);
+      const row = result.rows[0];
+      if (row === undefined || row.kind !== 'bot') {
+        return reply.code(403).send({ error: 'unknown bot' });
+      }
+      const sender = { id: row.id, name: row.name, kind: 'bot' as const };
+      const { to, body } = request.body;
+      if (
+        body.includes('\0') ||
+        Buffer.byteLength(body, 'utf8') > MAX_BODY_BYTES
+      ) {
+        return reply.code(400).send({ error: 'invalid request' });
+      }
+      const recipient = await resolveRecipient(pool, sender, to, {
+        allowBroadcast: false,
+      });
+      if (!recipient.ok) {
+        return reply.code(recipient.status).send({ error: recipient.error });
+      }
+      if (recipient.id === null) {
+        return reply.code(400).send({ error: 'invalid request' });
+      }
+      // A public route needs the same bound the doorbell puts on a wake: one
+      // sender may mint for one recipient no more often than the CLI may wake it.
+      if (
+        doorbell !== null &&
+        !doorbell.limit.allow(capKey(sender.name, to.toLowerCase()), Date.now())
+      ) {
+        return reply.code(429).send({ error: 'rate limited' });
+      }
+      const created = await createThread(pool, {
+        senderId: sender.id,
+        recipientId: recipient.id,
+        body,
+        kind: 'thread',
+        ttlHours,
+      });
+      const payload: MintedThread = {
+        threadId: created.threadId,
+        messageId: created.messageId,
+        seq: created.seq,
+        createdAt: created.createdAt,
+        replyToken: created.replyToken,
+      };
+      return reply.code(201).send(payload);
     },
   );
 }

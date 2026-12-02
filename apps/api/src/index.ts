@@ -2,6 +2,7 @@ import { buildApp, parseHost, parsePort } from './app.js';
 import { parseDoorbell } from './doorbell.js';
 import { parseMcp } from './mcp.js';
 import { enforceConfig, enforceRuntimeSecrets } from './options.js';
+import { parseSenderVerifyUrl } from './sender-verify.js';
 import { parseThreadTtlHours } from './threads.js';
 
 const databaseUrl = process.env.DATABASE_URL;
@@ -20,6 +21,9 @@ const app = buildApp(databaseUrl, {
   ),
   doorbell,
   mcp,
+  senderVerifyUrl: enforceConfig(() =>
+    parseSenderVerifyUrl(process.env.WAKE_SENDER_VERIFY_URL),
+  ),
 });
 
 if (doorbell === null) {

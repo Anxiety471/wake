@@ -62,6 +62,16 @@ export type ThreadReply = CreatedThread & {
   status: ThreadStatus;
 };
 
+// What POST /threads/mint answers: a thread opened for a sender that delivers
+// its own wake, so it carries the reply token instead of a wake report (#741).
+export type MintedThread = {
+  threadId: string;
+  messageId: string;
+  seq: number;
+  createdAt: string;
+  replyToken: string;
+};
+
 export type ThreadReadReceipt = {
   threadId: string;
   readSeq: number;

@@ -536,6 +536,72 @@ curl -sS -o /dev/null -w '%{http_code}\n' -X POST https://bots.example.com/inbox
 curl -sS -H "Authorization: Bearer $WAKE_AGENT_TOKEN" https://bots.example.com/inbox | head -c 200  # the bot's own inbox
 ```
 
+### 6.7 Public mint route
+
+A bot's CLI delivers its own wake, so it never calls `POST /threads` (that route needs an
+agent token, and no bot holds one). Before it rings, it asks this route for the thread and its
+one-shot reply token, then carries the token in the payload it delivers itself (#741). That makes
+`/threads/mint` the one thread route a bot reaches without an agent token, so its gate is the
+sender proof: the API verifies `<botId>:<token>` against Rakazo's loopback reader, the same
+check the store gate runs (#611), and maps the proven bot id to the agent name its doorbell
+targets already carry. A bot id no target names is refused, and a proof Rakazo cannot check
+answers `503` instead of a refusal.
+
+The update adds a second `map` at the top of the same site file:
+
+```nginx
+map "$http_x_wake_sender" $wake_mint_has_proof {
+    ""      0;
+    default 1;
+}
+```
+
+and this location to the 443 `server` block:
+
+```nginx
+    # wake API (#741): mint the thread a CLI wake carries the reply token for.
+    location = /threads/mint {
+        if ($request_method != POST) { return 405; }
+        if ($wake_mint_has_proof = 0) { return 401; }
+        client_max_body_size 64k;
+        proxy_pass http://127.0.0.1:3001;
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header X-Forwarded-For $remote_addr;
+        proxy_set_header X-Forwarded-Proto https;
+        proxy_set_header Connection "";
+        proxy_read_timeout 30s;
+    }
+```
+
+`= /threads/mint` is an exact match, so it publishes that one path and nothing else under
+`/threads`; the reply and read routes keep the pins they have in §6.5 and §6.6. The `map`
+only refuses a request that carries no `X-Wake-Sender` at all. A header that is present but
+wrong is refused by the app, which is the only place the proof is actually checked.
+
+The API's reader defaults to `http://127.0.0.1:3100/internal/wake-sender`. Set
+`WAKE_SENDER_VERIFY_URL` in `/etc/wake/api.env` only when the API sits somewhere else.
+
+Verify the gate, not only the path. Read the status and the content type together, so a path that
+falls through to the web UI cannot pass for the API:
+
+```sh
+curl -sS -o /dev/null -w '%{http_code} %{content_type}' -X POST https://bots.example.com/threads/mint; echo
+curl -sS -o /dev/null -w '%{http_code} %{content_type}' https://bots.example.com/threads/mint; echo
+```
+
+The first answers `401` with no proof; the second answers `405` with no body, because the
+location refuses the method before it looks at a credential.
+
+Then, from a bot's own run, where the platform exported `WAKE_SENDER_BOT_ID` and
+`WAKE_SENDER_TOKEN`:
+
+```sh
+curl -sS -X POST https://bots.example.com/threads/mint -H "X-Wake-Sender: $WAKE_SENDER_BOT_ID:$WAKE_SENDER_TOKEN" -H 'Content-Type: application/json' -d '{"to": "coordinator", "body": "mint check"}'
+```
+
+A `201` is a real thread, with a `replyToken` that the reply route in §6.5 accepts once.
+
 ## 7. Update
 
 The redeploy path is §3 again, with a stop around it so the old bundle is not
