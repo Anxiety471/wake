@@ -49,6 +49,24 @@ def section(text, heading):
     return text[start : min(ends)] if ends else text[start:]
 
 
+#: Every /threads location the runbook is allowed to publish, exactly as written.
+THREAD_LOCATIONS = (
+    "= /threads/mint",
+    '~ "^/threads/[0-9a-fA-F-]{36}/reply$"',
+    '~ "^/threads/[0-9a-fA-F-]{36}$"',
+)
+
+
+def thread_location_problems(text):
+    """Any other /threads location publishes a route that no section audits."""
+    problems = []
+    for line in re.findall(r"^\s*location\s+(.+?)\s*\{?\s*$", text, re.M):
+        route = line.strip()
+        if "/threads" in route and route not in THREAD_LOCATIONS:
+            problems.append(f"the runbook carries an unaudited /threads location: {route}")
+    return problems
+
+
 def reply_blocks(text):
     return nginx_blocks(section(text, HEADING))
 
@@ -68,8 +86,8 @@ def reply_problems(text):
     """
     problems = []
     blocks = nginx_blocks(text)
-    if len(blocks) != 5:
-        problems.append(f"expected the runbook's five audited nginx blocks, found {len(blocks)}")
+    if len(blocks) != 7:
+        problems.append(f"expected the runbook's seven audited nginx blocks, found {len(blocks)}")
     if HEADING not in text:
         return problems + ["§6.5 is gone from the runbook"]
     local = reply_blocks(text)
@@ -156,8 +174,65 @@ def reply_problems(text):
         problems.append("the gate block carries a location; a map belongs at http level")
 
     # A prefix anywhere would publish the rest of /threads, whatever §6.5 says.
-    if re.search(r"^\s*location\s+(?:\^~|~\*?|=\s*)?\s*/threads", text, re.M):
-        problems.append("the runbook carries a prefix location for /threads")
+    problems.extend(thread_location_problems(text))
+    return problems
+
+
+MINT_HEADING = "### 6.7 Public mint route"
+
+
+def mint_blocks(text):
+    return nginx_blocks(section(text, MINT_HEADING))
+
+
+def mint_problems(text):
+    """What §6.7 must publish: one exact location under a proof map, guards in order."""
+    problems = []
+    blocks = nginx_blocks(text)
+    if len(blocks) != 7:
+        problems.append(f"expected the runbook's seven audited nginx blocks, found {len(blocks)}")
+    if MINT_HEADING not in text:
+        return problems + ["§6.7 is gone from the runbook"]
+    local = mint_blocks(text)
+    if len(local) != 2:
+        problems.append(f"§6.7 shows {len(local)} nginx blocks, expected the map and the location")
+        return problems
+    gate = local[0]
+    block = local[1]
+
+    locations = re.findall(r"^\s*location\s+(.*?)\s*\{?\s*$", block, re.M)
+    if locations != ["= /threads/mint"]:
+        problems.append(f"§6.7 publishes {locations}, expected exactly ['= /threads/mint']")
+    if "location" in gate:
+        problems.append("the §6.7 gate block carries a location; a map belongs at http level")
+    if not re.search(r'^map\s+"\$http_x_wake_sender"\s+\$wake_mint_has_proof\s*\{', gate, re.M):
+        problems.append("§6.7 no longer defines $wake_mint_has_proof from $http_x_wake_sender")
+    if not re.search(r'^\s*""\s+0;', gate, re.M):
+        problems.append("the mint map no longer maps the empty header to 0")
+    if not re.search(r"^\s*default\s+1;", gate, re.M):
+        problems.append("the mint map no longer defaults to 1")
+
+    method_guard = "if ($request_method != POST) { return 405; }"
+    gate_guard = "if ($wake_mint_has_proof = 0) { return 401; }"
+    if method_guard not in block:
+        problems.append(f"§6.7 does not carry {method_guard} as written")
+    if gate_guard not in block:
+        problems.append(f"§6.7 does not carry {gate_guard} as written")
+    if method_guard in block and gate_guard in block and block.index(method_guard) > block.index(gate_guard):
+        problems.append("§6.7 checks the credential before the method, so a non-POST gets a 401 instead of a 405")
+    if "limit_except" in block:
+        problems.append("§6.7 gates the method with limit_except, which runs after the 401 check")
+    proxy = re.search(r"proxy_pass\s+(\S+);", block)
+    if proxy is None or proxy.group(1) != "http://127.0.0.1:3001":
+        problems.append("§6.7 does not proxy to the loopback API")
+    ceiling = re.search(r"client_max_body_size\s+(\d+)([km])?;", block)
+    if ceiling is None:
+        problems.append("§6.7 does not bound the request body")
+    else:
+        size = int(ceiling.group(1)) * UNITS[ceiling.group(2)]
+        if not 8 * 1024 <= size <= 64 * 1024:
+            problems.append(f"§6.7 body ceiling {size} B is not between the app's 8 KiB and 64k")
+    problems.extend(thread_location_problems(text))
     return problems
 
 
@@ -259,9 +334,9 @@ def read_problems(text):
             problems.append(f"section 6.6 body ceiling {size} B is not between the app's 8 KiB and 64k")
 
     # A prefix anywhere would publish the routes the read gate is not written for.
-    for route in ("/inbox", "/threads"):
-        if re.search(r"^\s*location\s+(?:\^~|~\*?|=\s*)?\s*" + re.escape(route) + r"\b", text, re.M):
-            problems.append(f"the runbook carries a prefix location for {route}")
+    if re.search(r"^\s*location\s+(?:\^~|~\*?|=\s*)?\s*/inbox\b", text, re.M):
+        problems.append("the runbook carries a prefix location for /inbox")
+    problems.extend(thread_location_problems(text))
     return problems
 
 
@@ -318,18 +393,60 @@ class PublishSnippetTest(unittest.TestCase):
         self.assertEqual(cited - local, set())
 
 
+class MintRoutePublishTest(unittest.TestCase):
+    def test_the_runbook_publishes_the_mint_route(self):
+        self.assertEqual(mint_problems(read()), [])
+
+    def test_a_prefix_mint_location_is_caught(self):
+        text = read().replace("location = /threads/mint", "location ^~ /threads/mint")
+        self.assertNotEqual(text, read())
+        self.assertNotEqual(mint_problems(text), [])
+
+    def test_an_unpublished_mint_route_is_caught(self):
+        text = read().replace("location = /threads/mint", "location = /threads/open")
+        self.assertNotEqual(text, read())
+        self.assertNotEqual(mint_problems(text), [])
+
+    def test_a_mint_route_without_the_proof_gate_is_caught(self):
+        self.assertNotEqual(mint_problems(read().replace("return 401", "return 404")), [])
+
+    def test_the_mint_method_guard_flipped_is_caught(self):
+        text = read().replace("if ($request_method != POST)", "if ($request_method = POST)")
+        self.assertNotEqual(text, read())
+        self.assertNotEqual(mint_problems(text), [])
+
+    def test_the_mint_proof_gate_inverted_is_caught(self):
+        text = read().replace("if ($wake_mint_has_proof = 0)", "if ($wake_mint_has_proof != 0)")
+        self.assertNotEqual(text, read())
+        self.assertNotEqual(mint_problems(text), [])
+
+    def test_a_mint_map_that_accepts_no_proof_is_caught(self):
+        old = 'map "$http_x_wake_sender" $wake_mint_has_proof {\n    ""      0;'
+        self.assertIn(old, read())
+        text = read().replace(old, 'map "$http_x_wake_sender" $wake_mint_has_proof {\n    ""      1;')
+        self.assertNotEqual(mint_problems(text), [])
+
+    def test_a_mint_route_without_a_body_ceiling_is_caught(self):
+        old = "        if ($wake_mint_has_proof = 0) { return 401; }\n        client_max_body_size 64k;\n"
+        self.assertIn(old, read())
+        text = read().replace(old, "        if ($wake_mint_has_proof = 0) { return 401; }\n")
+        self.assertNotEqual(mint_problems(text), [])
+
+
 class ReplyRoutePublishTest(unittest.TestCase):
     def test_the_runbook_publishes_the_reply_route_and_only_that_route(self):
         self.assertEqual(reply_problems(read()), [])
 
     def test_the_runbook_shows_the_audited_blocks_and_no_more(self):
         blocks = nginx_blocks(read())
-        self.assertEqual(len(blocks), 5)
+        self.assertEqual(len(blocks), 7)
         self.assertEqual(sum("= /mcp" in b for b in blocks), 1)
         self.assertEqual(sum("$wake_reply_has_auth" in b and "location" not in b for b in blocks), 1)
         self.assertEqual(sum("/reply" in b for b in blocks), 1)
         self.assertEqual(sum("$wake_read_has_auth" in b and "location" not in b for b in blocks), 1)
         self.assertEqual(sum("$wake_read_has_auth" in b and "location" in b for b in blocks), 1)
+        self.assertEqual(sum("$wake_mint_has_proof" in b and "location" not in b for b in blocks), 1)
+        self.assertEqual(sum("$wake_mint_has_proof" in b and "location" in b for b in blocks), 1)
 
     def test_a_prefix_location_for_threads_is_caught(self):
         """The first attempt at /mcp, one route further on: it publishes the whole store."""
@@ -424,8 +541,8 @@ class ReplyRoutePublishTest(unittest.TestCase):
         # config error, and one location pasted at http level silently does nothing.
         self.assertNotIn("map ", reply_block(read()))
         gates = [b for b in nginx_blocks(read()) if "map " in b]
-        self.assertEqual(len(gates), 2, "the reply gate and the read gate")
-        for needle in ("$wake_reply_has_auth", "$wake_read_has_auth"):
+        self.assertEqual(len(gates), 3, "the reply gate, the read gate and the mint gate")
+        for needle in ("$wake_reply_has_auth", "$wake_read_has_auth", "$wake_mint_has_proof"):
             one = [b for b in gates if needle in b]
             self.assertEqual(len(one), 1)
             self.assertNotIn("location", one[0])

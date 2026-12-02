@@ -7,6 +7,21 @@ The version lives in `bin/wake_config.py` (`VERSION`) and is sent as `User-Agent
 
 ### Added
 
+- **A CLI wake carries a reply token, so a busy recipient still gets a run for it (#741).** Every
+  wake `bin/wake` sent was tokenless, and Rakazo parks a tokenless delivery behind a live chat
+  run with no run that will ever claim it, so the wake arrives late or not at all. A wake from a
+  run that holds a sender proof now mints its thread at `POST /threads/mint` first and carries
+  the returned `replyToken` and `threadId` in its own payload, with
+  `ref: api-thread:<id>` when the caller passed no ref. Rakazo already reads that token as
+  `allowParallelRun`, so the recipient's answer gets a run of its own. The mint route is the one
+  thread route a bot reaches without an agent token, so its gate is the sender proof: the API
+  verifies `<botId>:<token>` against Rakazo's loopback reader and maps the proven bot id to the
+  agent name its doorbell targets already carry. A guest wake (no proof), a refused proof and an
+  API that does not publish the route all fall back to today's tokenless wake, so the wake itself
+  never pays for the token. The reply hint in `detail` names the thread and never the token, and
+  an ask keeps its own `thread:<id>` ref and hint. Publishing the route on a host is §6.7 of
+  `deploy/README.md` and is still a host action.
+
 - **The store, not the caller's environment, decides whether a silent record may claim a bot
   (#611).** Blanking `WAKE_SENDER_REQUIRED=` used to switch the silent-sender guard off, and that
   guard only ever ran in the caller's own process. Now the gate that fronts the thread store

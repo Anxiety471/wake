@@ -108,6 +108,12 @@ class FakeWakeApi:
         self.threads = []  # GET /threads rows, as the API returns them
         self.thread = {}  # uuid -> GET /threads/<id> body
         self.get_status = {}  # uuid, or "list", -> status for a read
+        self.mint_status = 201
+        self.mint_thread = "0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0"
+        self.mint_token = "mint-reply-token-0123456789abcdef"
+        self.mint_payload = None  # a 201 body to use instead, e.g. a malformed answer
+        self.mint_threads = None  # a list of thread ids to hand out in turn
+        self.mint_truncate = False  # answer with a body shorter than its Content-Length
         self.report = {}  # uuid -> the `wake` field a 201 answer carries (the doorbell report)
         outer = self
 
@@ -122,6 +128,38 @@ class FakeWakeApi:
 
             def do_POST(self):
                 body = self.rfile.read(int(self.headers.get("Content-Length", 0)))
+                if self.path == "/threads/mint":
+                    outer.requests.append(
+                        {
+                            "path": self.path,
+                            "thread": None,
+                            "headers": dict(self.headers),
+                            "json": json.loads(body or b"{}"),
+                        }
+                    )
+                    if outer.mint_truncate:
+                        self.send_response(201)
+                        self.send_header("Content-Type", "application/json")
+                        self.send_header("Content-Length", "200")
+                        self.end_headers()
+                        self.wfile.write(b'{"threadId":')
+                        self.close_connection = True
+                        return
+                    thread_id = outer.mint_threads.pop(0) if outer.mint_threads else outer.mint_thread
+                    if outer.mint_status == 201 and outer.mint_payload is not None:
+                        payload = outer.mint_payload
+                    elif outer.mint_status == 201:
+                        payload = {
+                            "threadId": thread_id,
+                            "messageId": "message-1",
+                            "seq": 1,
+                            "createdAt": "2026-11-16T04:00:00+08:00",
+                            "replyToken": outer.mint_token,
+                        }
+                    else:
+                        payload = {"error": "refused"}
+                    self._answer(outer.mint_status, payload)
+                    return
                 m = re.match(r"^/threads/([^/]+)/reply$", self.path)
                 tid = m.group(1) if m else None
                 outer.requests.append(
@@ -450,6 +488,104 @@ class SenderTokenTests(WakeTestCase):
         [req] = self.hook.requests
         self.assertEqual(req["json"]["source"], "bot:engineer")
         self.assertEqual(req["json"]["fromBotId"], "bot-engineer-0002")
+
+    def mint_env(self, **extra):
+        env = {
+            "WAKE_SOURCE": "bot:engineer",
+            "WAKE_SENDER_TOKEN": "sender-token-abc",
+            "WAKE_API": self.api.base,
+        }
+        env.update(extra)
+        return env
+
+    def test_a_bot_wake_mints_a_reply_token_and_names_its_thread(self):
+        """A wake with a proof opens the thread before it rings, and the payload carries the
+        token the busy recipient's own run answers it with (#741)."""
+        self.put_key("bot-coordinator-0001")
+        r = self.wake("coordinator", "PR", "#42", "is", "ready", env=self.mint_env())
+        self.assertEqual(r.returncode, 0, r.stderr)
+        [mint] = self.api.requests
+        self.assertEqual(mint["path"], "/threads/mint")
+        self.assertEqual(mint["headers"]["X-Wake-Sender"], "bot-engineer-0002:sender-token-abc")
+        self.assertEqual(mint["json"], {"to": "coordinator", "body": "PR #42 is ready"})
+        [req] = self.hook.requests
+        body = req["json"]
+        self.assertEqual(body["replyToken"], self.api.mint_token)
+        self.assertEqual(body["threadId"], self.api.mint_thread)
+        self.assertEqual(body["ref"], "api-thread:" + self.api.mint_thread)
+        # The id is in the text the recipient reads; the credential never is.
+        self.assertIn("[thread " + self.api.mint_thread + "]", body["detail"])
+        self.assertNotIn(self.api.mint_token, body["detail"])
+
+    def test_a_refused_mint_leaves_the_wake_exactly_as_it_was(self):
+        self.put_key("bot-coordinator-0001")
+        self.api.mint_status = 401
+        r = self.wake("coordinator", "hi", env=self.mint_env())
+        self.assertEqual(r.returncode, 0, r.stderr)
+        [req] = self.hook.requests
+        self.assertNotIn("replyToken", req["json"])
+        self.assertNotIn("threadId", req["json"])
+        self.assertEqual(req["json"]["ref"], "")
+
+    def test_a_wake_with_no_api_does_not_try_to_mint(self):
+        self.put_key("bot-coordinator-0001")
+        r = self.wake("coordinator", "hi", env={"WAKE_SOURCE": "bot:engineer", "WAKE_SENDER_TOKEN": "sender-token-abc"})
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.api.requests, [])
+
+    def test_an_unreachable_api_still_sends_the_wake(self):
+        """The mint is optional: connection refused must cost the token, never the wake."""
+        self.put_key("bot-coordinator-0001")
+        r = self.wake("coordinator", "hi", env=self.mint_env(WAKE_API="http://127.0.0.1:1"))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        [req] = self.hook.requests
+        self.assertNotIn("replyToken", req["json"])
+        self.assertEqual(req["json"]["ref"], "")
+
+    def test_a_malformed_mint_answer_is_ignored(self):
+        """An id the reply path cannot answer or a token with a space is not worth trusting."""
+        self.put_key("bot-coordinator-0001")
+        self.api.mint_payload = {"threadId": "not-a-thread-id", "replyToken": self.api.mint_token}
+        r = self.wake("coordinator", "hi", env=self.mint_env())
+        self.assertEqual(r.returncode, 0, r.stderr)
+        [req] = self.hook.requests
+        self.assertNotIn("replyToken", req["json"])
+        self.assertEqual(req["json"]["ref"], "")
+
+    def test_a_truncated_mint_answer_does_not_lose_the_wake(self):
+        """A short body is an http.client.IncompleteRead, not an OSError: the wake must still go."""
+        self.put_key("bot-coordinator-0001")
+        self.api.mint_truncate = True
+        r = self.wake("coordinator", "hi", env=self.mint_env())
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertNotIn("Traceback", r.stderr)
+        [req] = self.hook.requests
+        self.assertNotIn("replyToken", req["json"])
+
+    def test_the_idempotency_key_does_not_change_with_the_minted_thread(self):
+        """A retry within the window must collapse to one delivery, so the key ignores the hint."""
+        self.put_key("bot-coordinator-0001")
+        self.api.mint_threads = [
+            "11111111-1111-4111-8111-111111111111",
+            "22222222-2222-4222-8222-222222222222",
+        ]
+        first = self.wake("coordinator", "same text", env=self.mint_env())
+        second = self.wake("coordinator", "same text", env=self.mint_env())
+        self.assertEqual((first.returncode, second.returncode), (0, 0), first.stderr + second.stderr)
+        one, two = self.hook.requests
+        self.assertNotEqual(one["json"]["ref"], two["json"]["ref"])
+        self.assertEqual(one["headers"]["Idempotency-Key"], two["headers"]["Idempotency-Key"])
+
+    def test_a_thread_ref_keeps_its_own_reply_hint(self):
+        """An ask already tells the recipient how to answer its local thread; the minted token
+        rides along for the run, but the ref and the hint stay the ask's own (#741)."""
+        self.put_key("bot-coordinator-0001")
+        r = self.wake("coordinator", "hi", "--ref", "thread:abc", env=self.mint_env())
+        self.assertEqual(r.returncode, 0, r.stderr)
+        [req] = self.hook.requests
+        self.assertEqual(req["json"]["ref"], "thread:abc")
+        self.assertNotIn("reply: wake --reply", req["json"]["detail"])
+        self.assertEqual(req["json"]["replyToken"], self.api.mint_token)
 
     def test_me_reports_whether_wakes_are_proven_and_never_the_token(self):
         r = self.wake("--me", env={"WAKE_SENDER_TOKEN": "sender-token-abc"})

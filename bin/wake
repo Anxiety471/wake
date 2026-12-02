@@ -3,6 +3,7 @@
 import argparse
 import datetime
 import hashlib
+import http.client
 import json
 import os
 import random
@@ -895,6 +896,23 @@ def send(b, source, event, level, detail, ref, force=False, quiet=False, silent=
     # secret and refuses a payload whose fromBotId disagrees (#456). No token, no header, and the
     # wake is delivered exactly as it is today.
     sender_token = (CFG.get("WAKE_SENDER_TOKEN") or "").strip()
+    sender_header = (sender_proof(sender["id"], sender_token) or "") if sender and sender_token else ""
+    # A proven bot wake opens an API thread first and carries its one-shot reply token, so a
+    # recipient whose run is busy still gets a run of its own to answer from (#741). A proof the
+    # mint cannot spend - no API, an API without the route, a refused proof - leaves the wake
+    # exactly as it was: a tokenless wake is late, a lost wake is gone.
+    minted = mint_reply_token(b, message, sender_header) if sender_header else None
+    plain_detail = detail
+    plain_ref = ref
+    if minted:
+        thread_id, reply_token = minted
+        payload_extra = {"threadId": thread_id, "replyToken": reply_token}
+        if not ref:
+            ref = "api-thread:" + thread_id
+        if not ref.startswith("thread:"):
+            detail = detail + f' [thread {thread_id}] reply: wake --reply {thread_id} "YOUR ANSWER"'
+    else:
+        payload_extra = {}
     # An agent outside the bot fleet (skill:omp, harness:x) shows under its own name, never as a bot.
     kind, _, label = source.partition(":")
     agent = AGENT_NAMES.get(label, label) if kind in ("skill", "harness") and label else ""
@@ -909,13 +927,25 @@ def send(b, source, event, level, detail, ref, force=False, quiet=False, silent=
         "silent": bool(silent),
         "detail": detail,
         "ref": ref,
+        **payload_extra,
         "time": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
     }
     if len(json.dumps(payload).encode()) > PAYLOAD_MAX:
         # The chip is display text and the receiver falls back to `detail`; a lost wake is worse.
         payload.pop("message", None)
-    idem = hashlib.sha256(f"{b['id']}|{source}|{event}|{detail}|{int(time.time() // 600)}".encode()).hexdigest()[:32]
-    sender_header = (sender_proof(sender["id"], sender_token) or "") if sender and sender_token else ""
+    if payload.get("replyToken") and len(json.dumps(payload).encode()) > PAYLOAD_MAX:
+        # The token goes last: a tokenless wake is only late, while one the receiver
+        # refuses for size is gone. The ref and the hint go back with it, so nothing
+        # in the payload names a thread the recipient holds no credential for.
+        payload.pop("threadId", None)
+        payload.pop("replyToken", None)
+        payload["ref"] = plain_ref
+        payload["detail"] = plain_detail
+    # The key is built from the caller's detail, never the minted hint: a retry within the
+    # window must collapse to the same delivery even though it mints a new thread id.
+    idem = hashlib.sha256(f"{b['id']}|{source}|{event}|{plain_detail}|{int(time.time() // 600)}".encode()).hexdigest()[
+        :32
+    ]
     req = urllib.request.Request(
         f"{BASE}/{b['id']}/webhook",
         data=json.dumps(payload).encode(),
@@ -1143,6 +1173,47 @@ def ask(b, text, wait, level, source, force, no_send=False, silent=False):
 
 
 API_THREAD_ID = re.compile(r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")
+
+
+def mint_reply_token(b, message, proof):
+    """(thread id, reply token) for a wake this shell is about to send, or None when it cannot.
+
+    The wake API opens the thread and hands back its one-shot token; the caller puts the token in
+    its own payload, so a recipient whose run is busy still gets a run that can answer it (#741).
+    Every failure is today's tokenless wake: an API that predates the route, or a proof it will not
+    spend, must never cost the wake itself. The token is a credential, so it rides the payload and
+    never the text the recipient logs.
+    """
+    base = (CFG.get("WAKE_API") or "").strip()
+    if not proof or not base:
+        return None
+    data = json.dumps({"to": b["alias"], "body": message}, ensure_ascii=False).encode()
+    req = urllib.request.Request(
+        base + "/threads/mint",
+        data=data,
+        method="POST",
+        headers={
+            "X-Wake-Sender": proof,
+            "Content-Type": "application/json",
+            "User-Agent": "wake-cli/" + wake_config.VERSION,
+        },
+    )
+    try:
+        with NO_REDIRECT.open(req, timeout=5) as r:
+            answer = json.loads(r.read().decode() or "{}")
+    except (urllib.error.URLError, http.client.HTTPException, OSError, ValueError):
+        # A truncated or garbled answer is an HTTPException, not an OSError: a wake must never
+        # die on the optional mint, so every way this call can fail reads as "no token".
+        return None
+    if not isinstance(answer, dict):
+        return None
+    thread_id = answer.get("threadId")
+    token = answer.get("replyToken")
+    if not isinstance(thread_id, str) or not API_THREAD_ID.match(thread_id):
+        return None
+    if not isinstance(token, str) or not token or any(c.isspace() for c in token):
+        return None
+    return thread_id, token
 
 
 def api_thread_refusal(tid):
