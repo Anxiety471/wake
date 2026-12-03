@@ -294,20 +294,28 @@ def append_refusal(tid, stderr, claim, proven):
     """A failed store append worded by the cause that can be fixed (#703).
 
     A gate that knows the proven-append route checks the proof it was handed against the sender
-    token minted for that bot, so a refusal is an answer about this run's credential: a bad,
-    revoked or another bot's WAKE_SENDER_TOKEN reads exactly like an old gate, and telling the
-    reader to install a gate they already run sends them after the wrong component (#703). The
+    token minted for that bot, so a refusal of the proof is an answer about this run's credential:
+    a bad, revoked or another bot's WAKE_SENDER_TOKEN reads exactly like an old gate, and telling
+    the reader to install a gate they already run sends them after the wrong component (#703). The
     store's own mode sentence is dropped there too, because the store accepted nothing that had
     anything to do with it.
+
+    Any other failure is left exactly as the gate worded it. A proof in hand does not make every
+    failure a refusal of that proof: an io error, a size cap or a payload the gate will not take is
+    the gate naming its own cause, and adding "not the store" to it would invent a second, wrong
+    one - the same mistake in the other direction (#703).
     """
     text = "cannot write thread " + tid + ": " + (stderr or "").strip()[-200:]
     if not proven:
         return text + f" (the store {THREADS} must exist and be writable by this user: root:wake 3770, setgid + sticky)"
-    if any(mark in (stderr or "").lower() for mark in UNKNOWN_ROUTE_MARKS):
+    err = (stderr or "").lower()
+    if any(mark in err for mark in UNKNOWN_ROUTE_MARKS):
         return (
             text
             + " (this host's gate does not know the proven-append route: install the gate that ships with this wake)"
         )
+    if "sender proof" not in err:
+        return text
     return text + (
         f" (the gate refused the sender proof for {claim}, not the store: the WAKE_SENDER_TOKEN this"
         f" run holds is not a live sender token for that bot - bad, revoked, or minted for another"

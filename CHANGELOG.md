@@ -354,7 +354,9 @@ The version lives in `bin/wake_config.py` (`VERSION`) and is sent as `User-Agent
   credential it is (`WAKE_SENDER_TOKEN` is bad, revoked, or minted for another bot), drops the
   store-mode sentence that never applied, and keeps the install hint only for a gate that refuses
   the op itself - v12's "refused (not a wake-store op)" or a shell that has no such command - which
-  is the one case where it is true
+  is the one case where it is true. Every other failure, an io error or a size cap included, is
+  passed through as the gate worded it: a proof in hand does not make every failure a refusal of
+  that proof
   ([#703](https://github.com/Anxiety471/wake/issues/703)).
 
 - **A reply line names the message it created (#293).** A `seq` is a position inside one thread, so

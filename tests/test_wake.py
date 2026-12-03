@@ -1086,6 +1086,40 @@ class ThreadTests(WakeTestCase):
                 self.assertIn("install the gate that ships with this wake", r.stderr)
                 self.assertNotIn("WAKE_SENDER_TOKEN", r.stderr)
 
+    def test_a_gate_io_error_is_not_blamed_on_the_token(self):
+        """A proof in hand does not make every failure a refusal of it (#703). The gate names an io
+        error, a size cap, a payload it will not take: that is its own answer about its own store,
+        and the CLI must pass it through rather than assert the store is fine and send the reader
+        after the credential."""
+        hostops = os.path.join(self.fakebin, "hostops-io-error")
+        write_exe(
+            hostops,
+            """
+            #!/bin/sh
+            cat > /dev/null
+            echo "wake-gate: io error: Disk quota exceeded (errno=122, key=t1, target=/var/lib/rakazo-wake/threads/t1.jsonl)" >&2
+            exit 1
+        """,
+        )
+        r = self.wake(
+            "--ask",
+            "engineer",
+            "io probe",
+            "--no-send",
+            env={
+                "WAKE_HOSTOPS": hostops,
+                "WAKE_SOURCE": "bot:engineer",
+                "WAKE_SENDER_BOT_ID": "bot-engineer-0002",
+                "WAKE_SENDER_TOKEN": "a-token",
+            },
+        )
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("Disk quota exceeded", r.stderr)
+        self.assertNotIn("WAKE_SENDER_TOKEN", r.stderr)
+        self.assertNotIn("not the store", r.stderr)
+        self.assertNotIn("install the gate", r.stderr)
+        self.assertNotIn("3770", r.stderr)
+
     def test_unreadable_store_is_not_reported_as_a_missing_thread(self):
         hostops = os.path.join(self.fakebin, "hostops-denied")
         write_exe(
