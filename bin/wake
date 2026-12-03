@@ -282,9 +282,46 @@ def _host_run(cmd, data=None):
     return subprocess.run([HOSTOPS, cmd], input=data, capture_output=True, text=True)
 
 
-#: What a refused proven append adds: the store gate has to know the route, or the call is one it
-#: must refuse rather than an append it might perform unproven.
-PROVEN_HINT = " (this host's gate does not know the proven-append route: install the gate that ships with this wake)"
+#: What a gate that predates the proven-append route answers (#703). It cannot run the call at all,
+#: so it refuses the whole op instead of the proof: gate v12 says so itself, "a gate that predates
+#: this route refuses the whole call as 'not a wake-store op'" (deploy/gate/rakazo-wake-gate.v12).
+#: The rest is the wording of a shell or of a gate that has no such route. These are the shapes the
+#: CLI can actually see, and each one is the case where installing the shipped gate is the fix.
+UNKNOWN_ROUTE_MARKS = ("not a wake-store op", "unknown command", "unknown route", "command not found", "usage:")
+
+
+def append_refusal(tid, stderr, claim, proven):
+    """A failed store append worded by the cause that can be fixed (#703).
+
+    A gate that knows the proven-append route checks the proof it was handed against the sender
+    token minted for that bot, so a refusal of the proof is an answer about this run's credential:
+    a bad, revoked or another bot's WAKE_SENDER_TOKEN reads exactly like an old gate, and telling
+    the reader to install a gate they already run sends them after the wrong component (#703). The
+    store's own mode sentence is dropped there too, because the store accepted nothing that had
+    anything to do with it.
+
+    Any other failure is left exactly as the gate worded it. A proof in hand does not make every
+    failure a refusal of that proof: an io error, a size cap or a payload the gate will not take is
+    the gate naming its own cause, and adding "not the store" to it would invent a second, wrong
+    one - the same mistake in the other direction (#703).
+    """
+    text = "cannot write thread " + tid + ": " + (stderr or "").strip()[-200:]
+    if not proven:
+        return text + f" (the store {THREADS} must exist and be writable by this user: root:wake 3770, setgid + sticky)"
+    err = (stderr or "").lower()
+    if any(mark in err for mark in UNKNOWN_ROUTE_MARKS):
+        return (
+            text
+            + " (this host's gate does not know the proven-append route: install the gate that ships with this wake)"
+        )
+    if "sender proof" not in err:
+        return text
+    return text + (
+        f" (the gate refused the sender proof for {claim}, not the store: the WAKE_SENDER_TOKEN this"
+        f" run holds is not a live sender token for that bot - bad, revoked, or minted for another"
+        f" bot. Run this from the bot's own run, or send it as a wake, which proves the sender in a"
+        f" header)"
+    )
 
 
 def thread_append(tid, rec):
@@ -313,14 +350,8 @@ def thread_append(tid, rec):
     except OSError as e:
         sys.exit(f"cannot write thread {tid}: {e}")
     if r.returncode != 0:
-        sys.exit(
-            "cannot write thread "
-            + tid
-            + ": "
-            + (r.stderr or r.stdout).strip()[-200:]
-            + (PROVEN_HINT if proven else "")
-            + f" (the store {THREADS} must exist and be writable by this user: root:wake 3770, setgid + sticky)"
-        )
+        claim = next((s for s in (rec.get("from"), rec.get("owner")) if claims_bot(s)), "this run's sender")
+        sys.exit(append_refusal(tid, r.stderr or r.stdout, claim, proven))
 
 
 def bridge_failed(r):
