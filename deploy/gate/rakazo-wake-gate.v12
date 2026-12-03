@@ -516,8 +516,20 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
 _SENDER_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect)
 
 
+class VerifierSilent(Exception):
+    """The sender reader did not answer, so it never judged the token (#703 follow-up)."""
+
+
 def _sender_verified(bot_id, token):
-    """True when the API says this token is this bot's sender secret. Any doubt is False."""
+    """True when the API says this token is this bot's sender secret.
+
+    False is a judgment of the token: a 200 naming another bot, a 4xx, or a redirect (the opener
+    refuses to follow one, and deploy/gate/README.md calls a redirect a refusal). A reader that
+    never answered - a refused connection, a timeout, a 5xx, a body that is not an answer - raises
+    VerifierSilent instead: "any doubt is False" made an unreachable API arrive at the CLI as "the
+    sender proof ... was refused", and the CLI then told the reader to rotate a live
+    WAKE_SENDER_TOKEN, the same wrong-component blame #703 removed (#703 follow-up).
+    """
     body = json.dumps({"botId": bot_id, "token": token}).encode()
     req = urllib.request.Request(
         SENDER_VERIFY,
@@ -530,8 +542,15 @@ def _sender_verified(bot_id, token):
             if r.status != 200:
                 return False
             answer = json.loads(r.read(4096).decode() or "{}")
-    except (urllib.error.URLError, OSError, ValueError):
-        return False
+    except urllib.error.HTTPError as e:
+        # A 3xx is never followed and a 4xx rejects this token: both are the reader's answer.
+        if e.code < 500:
+            return False
+        raise VerifierSilent(f"HTTP {e.code}") from None
+    except (urllib.error.URLError, OSError) as e:
+        raise VerifierSilent(getattr(e, "reason", None) or e) from None
+    except ValueError:
+        raise VerifierSilent("the answer was not JSON") from None
     return isinstance(answer, dict) and answer.get("botId") == bot_id
 
 
@@ -567,7 +586,17 @@ def h_thread_append_proven(k, data, out):
     for label in _bot_claims(recs):
         if _alias_bot_id(_bot_alias(label)) != bot_id:
             raise Refuse(f"a proof for {bot_id} cannot stand for {_logsafe(label, 64)}")
-    if not _sender_verified(bot_id, token):
+    try:
+        verified = _sender_verified(bot_id, token)
+    except VerifierSilent as e:
+        # Never "the sender proof ... was refused": the CLI keys its token advice off that phrase,
+        # and a reader that did not answer judged no token (#703 follow-up).
+        raise Refuse(
+            "the sender check did not run: the loopback verifier did not answer ("
+            + _logsafe(str(e), 120)
+            + "); the token was not judged and nothing was written"
+        ) from None
+    if not verified:
         raise Refuse(f"the sender proof for {bot_id} was refused")
     append_bytes(os.path.join(THREADS, k + ".jsonl"), payload)
 

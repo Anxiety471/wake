@@ -42,3 +42,7 @@ b21b9c6421f669582a639af39e19ac6799dc3057b30f9a67c75457cb9db1a76e
 0a666bbcaa02946d1ff26c52d9202b73d307359b2454810029feee15c4c013ab
 90910b0b35f37c10b8120296689dbfc0a03cb66e8ab70b51f3efcad14f8a7443
 c99146b55e4c1f8895fd0e14dea0c65cafe901d4c632727b8c36eb327357b10a
+
+# The v12 gate sha256 this change ships: the verifier-silent refusal and the named exit status,
+# recorded in CHANGELOG.md so an install can be checked against the bytes rather than the filename.
+e913418f16203bd5f24eb4a1187dc47e2d70bd87923a07961254e41b2dde7074

@@ -346,6 +346,23 @@ The version lives in `bin/wake_config.py` (`VERSION`) and is sent as `User-Agent
   ([#22](https://github.com/Anxiety471/wake/issues/22)).
 
 ### Fixed
+- **A verifier that never answered is not a refused token, and a silent host exit names its status
+  (#703 follow-up).** The gate's `_sender_verified` answered `False` for any doubt, a refused
+  connection, a timeout, a 5xx and a body that was not an answer included, and the caller worded
+  every `False` as "the sender proof for <bot> was refused". A reader that never answered judged
+  no token, so `bin/wake` told the reader to rotate a live `WAKE_SENDER_TOKEN`: the same
+  wrong-component blame #703 removed, with the loopback API down as the trigger. A reader that
+  does not answer now raises `VerifierSilent`, and the gate refuses with a distinct sentence that
+  never says the proof was refused, which the CLI passes through untouched; a 4xx and a redirect
+  stay refusals of the token, as `deploy/gate/README.md` documents. Separately, an append whose
+  host command exited non-zero with no bytes printed only `cannot write thread <id>: `, a
+  sentence that stops at the colon and reads as if the store had vanished; it now names the exit
+  status (`the host command exited 3 without a message`). The gate artifact changed, so the
+  sha256 in the #611 note above identifies the bytes as first shipped, not this revision: the
+  current `deploy/gate/rakazo-wake-gate.v12` is sha256
+  `e913418f16203bd5f24eb4a1187dc47e2d70bd87923a07961254e41b2dde7074`.
+  ([#703](https://github.com/Anxiety471/wake/issues/703))
+
 - **A refused sender proof blames the token, not the gate (#703).** On a store append that
   carries a proof, the CLI added "this host's gate does not know the proven-append route: install
   the gate that ships with this wake" to any failure, so a 401 from a bad or absent sender token
