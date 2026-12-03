@@ -282,10 +282,12 @@ def _host_run(cmd, data=None):
     return subprocess.run([HOSTOPS, cmd], input=data, capture_output=True, text=True)
 
 
-#: A gate that predates the proven-append route cannot run the call at all, so it answers with an
-#: unknown command instead of a refusal of the proof. That is the only failure where installing the
-#: gate that ships with this wake is the fix (#703).
-UNKNOWN_ROUTE_MARKS = ("unknown command", "unknown route", "not found", "usage:")
+#: What a gate that predates the proven-append route answers (#703). It cannot run the call at all,
+#: so it refuses the whole op instead of the proof: gate v12 says so itself, "a gate that predates
+#: this route refuses the whole call as 'not a wake-store op'" (deploy/gate/rakazo-wake-gate.v12).
+#: The rest is the wording of a shell or of a gate that has no such route. These are the shapes the
+#: CLI can actually see, and each one is the case where installing the shipped gate is the fix.
+UNKNOWN_ROUTE_MARKS = ("not a wake-store op", "unknown command", "unknown route", "command not found", "usage:")
 
 
 def append_refusal(tid, stderr, claim, proven):
@@ -340,7 +342,7 @@ def thread_append(tid, rec):
     except OSError as e:
         sys.exit(f"cannot write thread {tid}: {e}")
     if r.returncode != 0:
-        claim = next((s for s in (rec.get("from"), rec.get("owner")) if claims_bot(s)), "this run")
+        claim = next((s for s in (rec.get("from"), rec.get("owner")) if claims_bot(s)), "this run's sender")
         sys.exit(append_refusal(tid, r.stderr or r.stdout, claim, proven))
 
 

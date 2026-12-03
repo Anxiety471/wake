@@ -1050,33 +1050,41 @@ class ThreadTests(WakeTestCase):
         self.assertNotIn("3770", r.stderr)
 
     def test_an_old_gate_still_gets_the_install_hint(self):
-        """A gate that cannot run the route says so itself, and that stays the one case where the
-        install hint is true (#703)."""
-        hostops = os.path.join(self.fakebin, "hostops-old-route")
-        write_exe(
-            hostops,
-            """
-            #!/bin/sh
-            cat > /dev/null
-            echo "bash: wake-proven-append: command not found" >&2
-            exit 127
-        """,
+        """A gate that cannot run the route says so in its own words, and that stays the one case
+        where the install hint is true (#703). The first shape is what gate v12 itself names for a
+        route it does not have - the real answer, not the shell's - and the second is a shell that
+        cannot find the command at all."""
+        answers = (
+            "wake-gate: refused (not a wake-store op)",
+            "bash: wake-proven-append: command not found",
         )
-        r = self.wake(
-            "--ask",
-            "engineer",
-            "route probe",
-            "--no-send",
-            env={
-                "WAKE_HOSTOPS": hostops,
-                "WAKE_SOURCE": "bot:engineer",
-                "WAKE_SENDER_BOT_ID": "bot-engineer-0002",
-                "WAKE_SENDER_TOKEN": "a-token",
-            },
-        )
-        self.assertEqual(r.returncode, 1)
-        self.assertIn("install the gate that ships with this wake", r.stderr)
-        self.assertNotIn("WAKE_SENDER_TOKEN", r.stderr)
+        for i, answer in enumerate(answers):
+            with self.subTest(answer=answer):
+                hostops = os.path.join(self.fakebin, "hostops-old-route-" + str(i))
+                write_exe(
+                    hostops,
+                    f"""
+                    #!/bin/sh
+                    cat > /dev/null
+                    echo "{answer}" >&2
+                    exit 1
+                """,
+                )
+                r = self.wake(
+                    "--ask",
+                    "engineer",
+                    "route probe",
+                    "--no-send",
+                    env={
+                        "WAKE_HOSTOPS": hostops,
+                        "WAKE_SOURCE": "bot:engineer",
+                        "WAKE_SENDER_BOT_ID": "bot-engineer-0002",
+                        "WAKE_SENDER_TOKEN": "a-token",
+                    },
+                )
+                self.assertEqual(r.returncode, 1)
+                self.assertIn("install the gate that ships with this wake", r.stderr)
+                self.assertNotIn("WAKE_SENDER_TOKEN", r.stderr)
 
     def test_unreadable_store_is_not_reported_as_a_missing_thread(self):
         hostops = os.path.join(self.fakebin, "hostops-denied")
