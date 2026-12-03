@@ -1017,6 +1017,67 @@ class ThreadTests(WakeTestCase):
         self.assertIn("sticky", r.stderr)
         self.assertNotIn("2770", r.stderr)
 
+    def test_a_refused_sender_proof_names_the_token_not_the_gate(self):
+        """#703: with a token in hand the CLI sends the proven append, so a refusal is the gate
+        answering on that token. Blaming an old gate sent the reader to reinstall a gate that
+        already knows the route, and left the credential that was refused unnamed."""
+        hostops = os.path.join(self.fakebin, "hostops-refuse-proof")
+        write_exe(
+            hostops,
+            """
+            #!/bin/sh
+            cat > /dev/null
+            echo "wake-gate: refused: the sender proof for bot:engineer was refused" >&2
+            exit 1
+        """,
+        )
+        r = self.wake(
+            "--ask",
+            "engineer",
+            "proof probe",
+            "--no-send",
+            env={
+                "WAKE_HOSTOPS": hostops,
+                "WAKE_SOURCE": "bot:engineer",
+                "WAKE_SENDER_BOT_ID": "bot-engineer-0002",
+                "WAKE_SENDER_TOKEN": "stale-token",
+            },
+        )
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("WAKE_SENDER_TOKEN", r.stderr)
+        self.assertIn("not a live sender token", r.stderr)
+        self.assertNotIn("does not know the proven-append route", r.stderr)
+        self.assertNotIn("3770", r.stderr)
+
+    def test_an_old_gate_still_gets_the_install_hint(self):
+        """A gate that cannot run the route says so itself, and that stays the one case where the
+        install hint is true (#703)."""
+        hostops = os.path.join(self.fakebin, "hostops-old-route")
+        write_exe(
+            hostops,
+            """
+            #!/bin/sh
+            cat > /dev/null
+            echo "bash: wake-proven-append: command not found" >&2
+            exit 127
+        """,
+        )
+        r = self.wake(
+            "--ask",
+            "engineer",
+            "route probe",
+            "--no-send",
+            env={
+                "WAKE_HOSTOPS": hostops,
+                "WAKE_SOURCE": "bot:engineer",
+                "WAKE_SENDER_BOT_ID": "bot-engineer-0002",
+                "WAKE_SENDER_TOKEN": "a-token",
+            },
+        )
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("install the gate that ships with this wake", r.stderr)
+        self.assertNotIn("WAKE_SENDER_TOKEN", r.stderr)
+
     def test_unreadable_store_is_not_reported_as_a_missing_thread(self):
         hostops = os.path.join(self.fakebin, "hostops-denied")
         write_exe(

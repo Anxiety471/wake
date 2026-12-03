@@ -346,6 +346,16 @@ The version lives in `bin/wake_config.py` (`VERSION`) and is sent as `User-Agent
   ([#22](https://github.com/Anxiety471/wake/issues/22)).
 
 ### Fixed
+- **A refused sender proof blames the token, not the gate (#703).** On a store append that
+  carries a proof, the CLI added "this host's gate does not know the proven-append route: install
+  the gate that ships with this wake" to any failure, so a 401 from a bad or absent sender token
+  read as an out-of-date gate. The gate the fleet runs does know the route: it answers a refused
+  proof against the token minted for that bot. `append_refusal()` now words a refusal as the
+  credential it is (`WAKE_SENDER_TOKEN` is bad, revoked, or minted for another bot), drops the
+  store-mode sentence that never applied, and keeps the install hint only for a gate that answers
+  an unknown command, which is the one case where it is true
+  ([#703](https://github.com/Anxiety471/wake/issues/703)).
+
 - **A reply line names the message it created (#293).** A `seq` is a position inside one thread, so
   two threads share every number and a seq quoted on its own cannot be looked up. `wake --reply` to
   an API thread printed only the seq; the line now reads
