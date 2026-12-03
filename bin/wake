@@ -302,7 +302,10 @@ def append_refusal(tid, stderr, claim, proven):
     if not proven:
         return text + f" (the store {THREADS} must exist and be writable by this user: root:wake 3770, setgid + sticky)"
     if any(mark in (stderr or "").lower() for mark in UNKNOWN_ROUTE_MARKS):
-        return text + " (this host's gate does not know the proven-append route: install the gate that ships with this wake)"
+        return (
+            text
+            + " (this host's gate does not know the proven-append route: install the gate that ships with this wake)"
+        )
     return text + (
         f" (the gate refused the sender proof for {claim}, not the store: the WAKE_SENDER_TOKEN this"
         f" run holds is not a live sender token for that bot - bad, revoked, or minted for another"
