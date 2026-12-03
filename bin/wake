@@ -290,7 +290,7 @@ def _host_run(cmd, data=None):
 UNKNOWN_ROUTE_MARKS = ("not a wake-store op", "unknown command", "unknown route", "command not found", "usage:")
 
 
-def append_refusal(tid, stderr, claim, proven):
+def append_refusal(tid, stderr, claim, proven, status=0):
     """A failed store append worded by the cause that can be fixed (#703).
 
     A gate that knows the proven-append route checks the proof it was handed against the sender
@@ -304,8 +304,15 @@ def append_refusal(tid, stderr, claim, proven):
     failure a refusal of that proof: an io error, a size cap or a payload the gate will not take is
     the gate naming its own cause, and adding "not the store" to it would invent a second, wrong
     one - the same mistake in the other direction (#703).
+
+    A non-zero exit that wrote nothing is worded by its status: the sentence used to stop at the
+    colon, which reads as if the store itself had vanished, and the exit status is the one fact
+    the caller has left (#703 follow-up).
     """
-    text = "cannot write thread " + tid + ": " + (stderr or "").strip()[-200:]
+    detail = (stderr or "").strip()[-200:]
+    if not detail:
+        detail = f"the host command exited {status} without a message"
+    text = "cannot write thread " + tid + ": " + detail
     if not proven:
         return text + f" (the store {THREADS} must exist and be writable by this user: root:wake 3770, setgid + sticky)"
     err = (stderr or "").lower()
@@ -351,7 +358,7 @@ def thread_append(tid, rec):
         sys.exit(f"cannot write thread {tid}: {e}")
     if r.returncode != 0:
         claim = next((s for s in (rec.get("from"), rec.get("owner")) if claims_bot(s)), "this run's sender")
-        sys.exit(append_refusal(tid, r.stderr or r.stdout, claim, proven))
+        sys.exit(append_refusal(tid, r.stderr or r.stdout, claim, proven, r.returncode))
 
 
 def bridge_failed(r):

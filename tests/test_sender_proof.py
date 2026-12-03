@@ -13,6 +13,7 @@ matched, whatever the record claimed.
 
 import json
 import os
+import socket
 import subprocess
 import threading
 import unittest
@@ -62,6 +63,15 @@ class FakeSenderReader:
     def close(self):
         self.server.shutdown()
         self.server.server_close()
+
+
+def dead_url():
+    """A loopback URL with nothing behind it: the port was free a moment ago."""
+    probe = socket.socket()
+    probe.bind(("127.0.0.1", 0))
+    port = probe.getsockname()[1]
+    probe.close()
+    return f"http://127.0.0.1:{port}/internal/wake-sender"
 
 
 class Answerer:
@@ -313,6 +323,40 @@ class SenderProofTests(WakeTestCase):
         self.assertIn("was refused", r.stderr)
         self.assertEqual(self.stored(), [])
 
+    def test_an_unreachable_verifier_is_not_blamed_on_the_token(self):
+        """End to end: a reader that never answered judged no token, so the CLI must pass the
+        gate's own sentence through instead of telling the reader to rotate WAKE_SENDER_TOKEN
+        (#703 follow-up)."""
+        self.make_store()
+        r = self.wake(
+            "engineer",
+            "note",
+            "--silent",
+            env=self.bot_env(WAKE_TEST_VERIFY_URL=dead_url()),
+        )
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn("did not answer", r.stderr)
+        self.assertNotIn("WAKE_SENDER_TOKEN", r.stderr)
+        self.assertNotIn("was refused", r.stderr)
+        self.assertNotIn("3770", r.stderr)
+        self.assertEqual(self.stored(), [])
+
+    def test_a_silent_non_zero_host_exit_names_its_status(self):
+        """A host command that exits non-zero with no bytes used to print 'cannot write thread t1: '
+        and stop; the status is the one cause left (#703 follow-up)."""
+        self.make_store()
+        silent = os.path.join(self.fakebin, "silent-hostops")
+        write_exe(
+            silent,
+            "#!/usr/bin/env python3\nimport sys\nsys.stdin.buffer.read()\nsys.exit(3)\n",
+        )
+        r = self.wake("engineer", "note", "--silent", env=self.bot_env(WAKE_HOSTOPS=silent))
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn("cannot write thread", r.stderr)
+        self.assertIn("exited 3 without a message", r.stderr)
+        self.assertNotIn("3770", r.stderr)
+        self.assertEqual(self.stored(), [])
+
     # ---- the proof that stands ---------------------------------------------------------------
 
     def test_a_valid_self_proof_lands_the_record_and_never_the_token(self):
@@ -451,6 +495,43 @@ class SenderProofTests(WakeTestCase):
         self.assertEqual(len(self.stored()), 1)
 
     # ---- the verification call: no proxy, no redirect (#611) ---------------------------------
+
+    def test_a_verifier_that_does_not_answer_is_not_a_refused_token(self):
+        """A refused connection is not a judgment of the token: the gate says the check did not
+        run, so the CLI cannot turn it into a dead-WAKE_SENDER_TOKEN sentence (#703 follow-up)."""
+        self.make_store()
+        env = self.gate_env(WAKE_TEST_VERIFY_URL=dead_url())
+        r = subprocess.run(
+            [self.gate, self.proven_cmd()],
+            input=self.proven_data({"from": "bot:coordinator", "text": "x"}),
+            capture_output=True,
+            text=True,
+            timeout=60,
+            env=env,
+        )
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn("the sender check did not run", r.stderr)
+        self.assertNotIn("was refused", r.stderr)
+        self.assertEqual(self.stored(), [])
+
+    def test_a_verifier_that_answers_5xx_is_not_a_refused_token(self):
+        self.make_store()
+        erroring = Answerer(500, answer={"error": "boom"})
+        self.addCleanup(erroring.close)
+        env = self.gate_env(WAKE_TEST_VERIFY_URL=erroring.url)
+        r = subprocess.run(
+            [self.gate, self.proven_cmd()],
+            input=self.proven_data({"from": "bot:coordinator", "text": "x"}),
+            capture_output=True,
+            text=True,
+            timeout=60,
+            env=env,
+        )
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn("the sender check did not run", r.stderr)
+        self.assertIn("HTTP 500", r.stderr)
+        self.assertNotIn("was refused", r.stderr)
+        self.assertEqual(self.stored(), [])
 
     def test_a_proxy_in_the_environment_cannot_vouch_for_a_wrong_token(self):
         """http_proxy pointed at a server that answers 200 for the claimed bot: the gate must not send

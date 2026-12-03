@@ -31,6 +31,14 @@ The verification call goes through an opener that ignores the environment's prox
 refuses every 3xx: a proxy would answer for the API and vouch for any token, and a followed redirect
 would re-send the token to wherever it names. A redirect from the reader is a refusal.
 
+A reader that never answers is not a refusal of the token. A refused connection, a timeout, a 5xx or
+a body that is not an answer raises `VerifierSilent`, and the gate answers "the sender check did
+not run: the loopback verifier did not answer (...); the token was not judged and nothing was
+written". `bin/wake` passes that sentence through with no token advice, because the token was
+never judged; a 4xx, and a 3xx the opener refuses to follow, stay the reader's refusal of the proof
+(#703 follow-up). An append whose host command exits non-zero with no bytes names its exit status
+instead of stopping at the colon.
+
 The plain append route now refuses any payload that claims a bot in `from` or `owner`, in any line.
 A client that predates v12 sends no proof, so its bot silent sends are refused until the client is
 updated: that is the fail-closed half of the change, not a bug. The CLI attaches the proof whenever
