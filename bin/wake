@@ -10,6 +10,7 @@ import random
 import re
 import shlex
 import shutil
+import stat
 import subprocess
 import sys
 import time
@@ -1506,6 +1507,11 @@ def wake_key_carrying(token):
             continue
         path = os.path.join(KEYS, name)
         try:
+            # The scan reads whatever a directory holds, not a file someone named. A FIFO here
+            # would block the open and a device would never end the read, so only a regular file
+            # is opened; stat() follows a symlink, so a link to a pipe is judged by its target.
+            if not stat.S_ISREG(os.stat(path).st_mode):
+                continue
             with open(path, encoding="utf-8", errors="replace") as f:
                 held = f.read().strip()
         except OSError:
