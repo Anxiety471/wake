@@ -301,6 +301,14 @@ The version lives in `bin/wake_config.py` (`VERSION`) and is sent as `User-Agent
 
 ### Changed
 
+- **A webhook key is documented as webhook-only, not an agent token (#301).** README and
+  `docs/protocol.md` now say it in the places an operator reads: the key in `WAKE_KEY_DIR`
+  authenticates `POST $WAKE_API_BASE/<bot-id>/webhook` and no other route, and
+  `WAKE_AGENT_TOKEN` is a different secret, the one `POST /agents` returned for the bot. The
+  protocol's request example carried the key as a bare Bearer with no note, so nothing said it
+  was scoped to that one route; `docs/doorbell.md` gains the same clause where it explains
+  that the key belongs to the recipient. No behaviour changes.
+
 - **The silent flag follows the sender: chatty from a person, silent from a bot.** `WAKE_SILENT` was one
   global defaulting to `1`, so a wake typed at a shell told the receiver to answer in the thread store and
   the person who typed it saw nothing in the chat in front of them; Joshua named the rule on 2026-11-28 -
