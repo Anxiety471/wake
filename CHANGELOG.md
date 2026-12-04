@@ -356,6 +356,15 @@ The version lives in `bin/wake_config.py` (`VERSION`) and is sent as `User-Agent
   `main`.
 
 ### Fixed
+- **The fake servers poll fifty times a second, so the suite runs in half the time.**
+  `ThreadingHTTPServer.serve_forever()` defaults to a 0.5 s `poll_interval`, and `shutdown()` waits
+  for that poll to return; each `WakeTestCase` starts two fake servers and closes both, so every
+  such test paid a full second at teardown while its body was milliseconds. Passing `args=(0.02,)`
+  at the eight `serve_forever` sites in the four test modules takes one of them from 1.01 s to
+  0.35 s and the full suite from 310.2 s to 152.5 s, same verdict (845 tests, 25 skips). The
+  recorded command `python3 -m unittest discover` from the repository root still runs zero tests,
+  because `tests/` has no `__init__.py`; `-s tests` is the form that runs the suite.
+
 - **`deploy/README.md` §5 expected 13 migration rows; there are 14.** The verify step's
   `select count(*) from schema_migrations` still carried the count from before
   `013_thread_reply_token.sql`, so the 2 Dec deploy read 14 against a line that said 13. The
