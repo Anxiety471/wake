@@ -1565,8 +1565,15 @@ def _sigint_default():
     it ignored (bash refuses to trap such a signal), so the test would time out wherever the
     runner itself was started as a background job. Reset in the child, not in the test process,
     so the suite's own signal handling is untouched.
+
+    A blocked mask outlives the handler reset as well: fork and exec inherit it, and a SIGINT
+    sent to a shell that starts with SIGINT blocked stays pending, so its trap never runs and
+    the wait reads as a timeout. Nothing here blocks it today, but the mask is process state
+    the child inherits rather than something this test sets, so it is cleared where the
+    disposition is (#817).
     """
     signal.signal(signal.SIGINT, signal.SIG_DFL)
+    signal.pthread_sigmask(signal.SIG_UNBLOCK, {signal.SIGINT})
 
 
 class WakeWaitTestCase(unittest.TestCase):
@@ -1709,7 +1716,20 @@ class WakeWaitTestCase(unittest.TestCase):
             self.assertGreaterEqual(
                 len(self.called()), 2, "the interrupt would race the baseline: the stub answered once"
             )
-            proc.send_signal(signal.SIGINT)
+            # One SIGINT is enough when the runner delivers it; a lost one says nothing about
+            # wake-wait. At #295's head the wait ran its whole 30 s window and exited 2 with the
+            # interrupt never acted on, while the same head was green in the sibling job and 3/3
+            # locally (#817). Three sends, 1.5 s apart, tell the two apart: a signal the runner
+            # dropped is gone only once, while a wait with no INT trap survives every send and
+            # still fails the assertion below. A send that lands inside a poll is deferred to the
+            # end of it, and both phases end the wait.
+            sends = 0
+            while sends < 3 and proc.poll() is None:
+                sends += 1
+                proc.send_signal(signal.SIGINT)
+                settled = time.time() + 1.5
+                while proc.poll() is None and time.time() < settled:
+                    time.sleep(0.05)
             # A trap that never fires leaves the loop at its own deadline, so the process cannot
             # outlive the window by more than the poll it is inside: waiting on the exit is bounded
             # too, with ten seconds of headroom for a slow runner. A bare communicate(timeout=20)
@@ -1720,14 +1740,14 @@ class WakeWaitTestCase(unittest.TestCase):
                 time.sleep(0.05)
             self.assertIsNotNone(
                 proc.poll(),
-                f"wake-wait was still polling {window + 10}s after the interrupt; an interrupt must end the wait",
+                f"wake-wait was still polling {window + 10}s after {sends} interrupts; an interrupt must end the wait",
             )
             out, err = proc.communicate()
         finally:
             if proc.poll() is None:
                 proc.kill()
                 proc.communicate()
-        self.assertEqual(proc.returncode, 130, "the interrupt did not end the wait: " + out + err)
+        self.assertEqual(proc.returncode, 130, f"the interrupt did not end the wait after {sends} sends: " + out + err)
         self.assertEqual(out, "", "an interrupt printed an answer")
 
     # ---- --from --------------------------------------------------------------------

@@ -356,6 +356,17 @@ The version lives in `bin/wake_config.py` (`VERSION`) and is sent as `User-Agent
   `main`.
 
 ### Fixed
+- **The wake-wait interrupt test sends three interrupts before it calls the trap missing.** At
+  6cd04c20 (the head of #295) one matrix job ran wake-wait's whole 30 s window and exited 2
+  with the interrupt never acted on, while the same head was green in the sibling job and 3/3
+  locally: a SIGINT the runner did not deliver said nothing about wake-wait, and a re-run
+  cleared it. The test now sends up to three, 1.5 s apart, so a dropped signal is retried while
+  a wait with no INT trap survives every send and still fails the assertion; _sigint_default
+  also unblocks SIGINT, a mask the child inherits across fork and exec and which outlives the
+  handler reset. Proved by two mutations: the #140 shape, a trap that cleans up and keeps
+  looping, still fails in 2 s with the older answer printed, and a no-op INT trap still fails
+  after three sends with rc 2.
+
 - **`deploy/README.md` §5 expected 13 migration rows; there are 14.** The verify step's
   `select count(*) from schema_migrations` still carried the count from before
   `013_thread_reply_token.sql`, so the 2 Dec deploy read 14 against a line that said 13. The
