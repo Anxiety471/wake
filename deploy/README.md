@@ -218,7 +218,19 @@ for the first seconds.
 
 The count must equal the number of `apps/api/src/migrations/*.sql` files; a lower one
 means the copy in §3 missed a file, and `/health` still answers `{"ok":true}` in that
-state because its check is `SELECT 1`.
+state because its check is `SELECT 1`. A higher one is not a failed deploy: the runner
+records a migration under its filename and only ever inserts, while the `rm -f` in §3
+deletes files, never rows, so a renamed or removed migration leaves its old version
+behind. Compare the two sides before touching either:
+
+```sh
+sudo -u postgres psql -d wake -tAc "select version from schema_migrations order by version"
+(cd apps/api/src/migrations && ls *.sql)   # the file set the count is compared with
+```
+
+A row with no file beside it is that stale version. Delete it only when the migration is
+gone for good: the runner keys on the version, so a row removed while its file is still
+installed runs that file again at the next boot.
 
 The last two checks catch the two ways this service lies about being up. A
 `migrations/` directory that is missing or unreadable does not stop the start: the

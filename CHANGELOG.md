@@ -356,6 +356,15 @@ The version lives in `bin/wake_config.py` (`VERSION`) and is sent as `User-Agent
   `main`.
 
 ### Fixed
+
+- **`deploy/README.md` §5 explained only a lower migration count (#862).** The verify step
+  already said what a lower `count(*)` means; a higher one was undocumented, and it is not a
+  failed deploy: `schema_migrations` is keyed on the filename and the runner only ever
+  inserts, while the §3 `rm -f` deletes files, never rows, so a renamed or removed migration
+  leaves its old version behind. The step now says so, shows the two commands that compare
+  the rows with the file set, and warns that a row removed while its file is still installed
+  runs that file again at the next boot.
+
 - **`deploy/README.md` §5 expected 13 migration rows; there are 14.** The verify step's
   `select count(*) from schema_migrations` still carried the count from before
   `013_thread_reply_token.sql`, so the 2 Dec deploy read 14 against a line that said 13. The
