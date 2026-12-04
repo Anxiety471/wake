@@ -126,7 +126,8 @@ the API, so the two payloads cannot share one hint (issue #96).
 ## Proving the sender
 
 The webhook key a wake travels with belongs to the **recipient**, so the
-`Authorization` header says who may be woken, not who sent the message. A
+`Authorization` header says who may be woken, not who sent the message -
+and it is not an agent token: the wake API reads it on no route (#301). A
 sender is proven by its own token, and the API only passes that proof along:
 
 ```
