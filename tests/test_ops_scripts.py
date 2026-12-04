@@ -1730,6 +1730,14 @@ class WakeWaitTestCase(unittest.TestCase):
                 settled = time.time() + 1.5
                 while proc.poll() is None and time.time() < settled:
                     time.sleep(0.05)
+
+            if sends > 1:
+                # The retry absorbs a lost SIGINT; it must not also hide one. Nothing else says so:
+                # the assertion messages name `sends` only when the test fails, so a green run that
+                # needed a second or third send is exactly the trace a dropped signal leaves.
+                # Printed, not asserted - the retry keeps a flake out of the verdict, this keeps
+                # the retry visible in the CI log (TASK-883).
+                print(f"note: wake-wait needed {sends} sends; a SIGINT was retried", file=sys.stderr, flush=True)
             # A trap that never fires leaves the loop at its own deadline, so the process cannot
             # outlive the window by more than the poll it is inside: waiting on the exit is bounded
             # too, with ten seconds of headroom for a slow runner. A bare communicate(timeout=20)
