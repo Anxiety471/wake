@@ -284,7 +284,7 @@ class WakeTestCase(unittest.TestCase):
                     pass
         shutil.rmtree(self.tmp, ignore_errors=True)
 
-    def run_bin(self, name, *args, env=None, stdin=None):
+    def run_bin(self, name, *args, env=None, stdin=None, timeout=60):
         e = dict(self.env, **(env or {}))
         return subprocess.run(
             [os.path.join(BIN, name), *args],
@@ -293,11 +293,11 @@ class WakeTestCase(unittest.TestCase):
             input=stdin,
             capture_output=True,
             text=True,
-            timeout=60,
+            timeout=timeout,
         )
 
-    def wake(self, *args, env=None):
-        return self.run_bin("wake", *args, env=env)
+    def wake(self, *args, env=None, timeout=60):
+        return self.run_bin("wake", *args, env=env, timeout=timeout)
 
     def test_every_run_is_told_not_to_cache_bytecode(self):
         """bin/wake imports bin/wake_config.py at startup, so a run without this writes
@@ -2055,6 +2055,51 @@ class ApiThreadReplyTests(WakeTestCase):
         self.assertIn("bot-engineer-0002.key", r.stderr)
         self.assertIn("X-Wake-Sender", r.stderr)
         self.assertIn("no route reads it as a bearer", r.stderr)
+        for secret in (key, "webhook-key-0123456789"):
+            self.assertNotIn(secret, r.stdout + r.stderr)
+
+    def test_a_fifo_in_the_key_dir_does_not_hang_the_refusal(self):
+        """#875: the scan opened every *.key, and open() on a FIFO waits for a writer this path
+        never sends, so one stray pipe there hung the CLI on the 401 that was meant to explain
+        itself. The real key beside it still names the file."""
+        key = "webhook-key-0123456789abcdef0123456789abcdef"
+        os.mkfifo(os.path.join(self.keys, "aaa.key"))
+        with open(os.path.join(self.keys, "bot-engineer-0002.key"), "w") as f:
+            f.write(key + "\n")
+        self.api.status[self.UUID] = 401
+        self.api.error[self.UUID] = "unauthorized"
+        r = self.wake("--reply", self.UUID, "the answer", env=self.api_env(token=key), timeout=10)
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("bot-engineer-0002.key", r.stderr)
+        self.assertIn("X-Wake-Sender", r.stderr)
+        for secret in (key, "webhook-key-0123456789"):
+            self.assertNotIn(secret, r.stdout + r.stderr)
+
+    def test_a_key_symlinked_to_a_fifo_is_not_a_wake_key(self):
+        """A symlink is followed, so the entry is judged by what it resolves to: a link to a pipe
+        is skipped like the pipe (#875)."""
+        os.mkfifo(os.path.join(self.keys, "pipe.key"))
+        os.symlink(os.path.join(self.keys, "pipe.key"), os.path.join(self.keys, "bot-engineer-0002.key"))
+        self.api.status[self.UUID] = 401
+        self.api.error[self.UUID] = "unauthorized"
+        r = self.wake("--reply", self.UUID, "the answer", env=self.api_env(token="not-a-key"), timeout=10)
+        self.assertEqual(r.returncode, 1)
+        self.assertNotIn("It holds a wake key", r.stderr)
+        self.assertIn("not a live agent token", r.stderr)
+
+    def test_a_key_symlinked_to_a_regular_file_is_still_a_wake_key(self):
+        """Keys are linked into place on some hosts, so only a resolved non-regular target is
+        skipped (#875)."""
+        key = "webhook-key-0123456789abcdef0123456789abcdef"
+        with open(os.path.join(self.keys, "real.key"), "w") as f:
+            f.write(key + "\n")
+        os.symlink(os.path.join(self.keys, "real.key"), os.path.join(self.keys, "bot-engineer-0002.key"))
+        self.api.status[self.UUID] = 401
+        self.api.error[self.UUID] = "unauthorized"
+        r = self.wake("--reply", self.UUID, "the answer", env=self.api_env(token=key))
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("bot-engineer-0002.key", r.stderr)
+        self.assertIn("X-Wake-Sender", r.stderr)
         for secret in (key, "webhook-key-0123456789"):
             self.assertNotIn(secret, r.stdout + r.stderr)
 

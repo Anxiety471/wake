@@ -356,6 +356,13 @@ The version lives in `bin/wake_config.py` (`VERSION`) and is sent as `User-Agent
   `main`.
 
 ### Fixed
+- **The key scan skips an entry that is not a regular file (#304).** The 401 line names a wake key
+  by opening every `*.key` in `WAKE_KEY_DIR`, and `open()` on a FIFO waits for a writer that never
+  comes, so one stray pipe in that directory hung the CLI on the very refusal that explains the
+  401. The scan now stats each entry first and skips anything that is not a regular file, judging
+  a symlink by what it resolves to: a link to a pipe is skipped, a link to a key file still counts.
+  The refusal keeps printing the key's full path, because that names the file to look at and the
+  path is not the secret ([#304](https://github.com/Anxiety471/wake/issues/304)).
 - **A 401 from the API names the credential this shell sent, and a wake key in `WAKE_AGENT_TOKEN`
   says so (#301).** Two refusals shared one sentence - "the token in WAKE_AGENT_TOKEN ... is not a
   live agent token for this bot" - so a shell that had sent `X-Wake-Reply-Token` was pointed at a
