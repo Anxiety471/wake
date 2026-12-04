@@ -207,7 +207,7 @@ keep saying `activating`. With the wider window it reaches `failed`, where
 ```sh
 systemctl is-active wake-api                      # active
 curl -fsS http://127.0.0.1:3001/health            # {"ok":true} - the check runs SELECT 1
-sudo -u postgres psql -d wake -tAc "select count(*) from schema_migrations"   # 13
+sudo -u postgres psql -d wake -tAc "select count(*) from schema_migrations"   # 14, one per file in apps/api/src/migrations
 sudo journalctl -u wake-api -n 20 --no-pager
 sudo grep -n '<generated' /etc/wake/api.env       # must print nothing
 sudo journalctl -u wake-api | grep -c 'migrations directory not found'        # 0
@@ -215,6 +215,10 @@ sudo journalctl -u wake-api | grep -c 'migrations directory not found'        # 
 
 `/health` answers 503 until migrations finish, so a 503 right after start is normal
 for the first seconds.
+
+The count must equal the number of `apps/api/src/migrations/*.sql` files; a lower one
+means the copy in §3 missed a file, and `/health` still answers `{"ok":true}` in that
+state because its check is `SELECT 1`.
 
 The last two checks catch the two ways this service lies about being up. A
 `migrations/` directory that is missing or unreadable does not stop the start: the
