@@ -356,6 +356,19 @@ The version lives in `bin/wake_config.py` (`VERSION`) and is sent as `User-Agent
   `main`.
 
 ### Fixed
+- **A 401 from the API names the credential this shell sent, and a wake key in `WAKE_AGENT_TOKEN`
+  says so (#301).** Two refusals shared one sentence - "the token in WAKE_AGENT_TOKEN ... is not a
+  live agent token for this bot" - so a shell that had sent `X-Wake-Reply-Token` was pointed at a
+  setting it never used, and a bot that exported `~/.config/wake/<bot-id>.key` as its agent token
+  read a bare 401: that file is a sender proof, it signs `POST /threads/mint` as `X-Wake-Sender`,
+  and no route reads it as a bearer. `bin/wake` now names the credential each answer carried
+  (`WAKE_AGENT_TOKEN` or `WAKE_REPLY_TOKEN`), and when that value is a wake key the shell holds, it
+  names the file and says what the key is for. A reply token refused as `invalid reply token` adds
+  the one fact the API cannot: the token answers one thread once, and the reply that used it cleared
+  it, so a second answer on the same thread reads exactly like a wrong token. Both sentences come
+  from local facts - the setting this shell chose and the key files it holds - and neither prints
+  the credential. `docs/protocol.md` and `docs/doorbell.md` carry the same two causes
+  ([#301](https://github.com/Anxiety471/wake/issues/301)).
 - **`deploy/README.md` §5 expected 13 migration rows; there are 14.** The verify step's
   `select count(*) from schema_migrations` still carried the count from before
   `013_thread_reply_token.sql`, so the 2 Dec deploy read 14 against a line that said 13. The

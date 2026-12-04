@@ -1470,14 +1470,91 @@ def api_read_missing(tid):
     )
 
 
+def sent_credential():
+    """The credential this shell's API calls carry, as (what it is, the setting that holds it).
+
+    Both answer paths choose it the same way - the bearer wins when both are set - so naming it
+    here can never disagree with the header api_reply or api_read_credential built (#840).
+    """
+    if (CFG.get("WAKE_AGENT_TOKEN") or "").strip():
+        return "agent token", "WAKE_AGENT_TOKEN"
+    if (CFG.get("WAKE_REPLY_TOKEN") or "").strip():
+        return "reply token", "WAKE_REPLY_TOKEN"
+    return None, None
+
+
+def wake_key_carrying(token):
+    """The key file (or the setting) this shell holds whose contents are the value, or None.
+
+    A wake key and an agent token are both 43 random base64url characters, so nothing about a
+    token says which it is; only the shell that holds it can tell, and only by comparing. They
+    are not interchangeable: a wake key signs a mint as X-Wake-Sender and an agent token is a
+    bearer. Naming the file is what turns the bare 401 into the one cause that explains it
+    (#840). The value is compared, never printed.
+    """
+    value = (token or "").strip()
+    if not value:
+        return None
+    if (CFG.get("WAKE_SENDER_TOKEN") or "").strip() == value:
+        return "WAKE_SENDER_TOKEN"
+    try:
+        names = sorted(os.listdir(KEYS))
+    except OSError:
+        return None
+    for name in names:
+        if not name.endswith(".key"):
+            continue
+        path = os.path.join(KEYS, name)
+        try:
+            with open(path, encoding="utf-8", errors="replace") as f:
+                held = f.read().strip()
+        except OSError:
+            continue
+        if held == value:
+            return path
+    return None
+
+
+def refusal_cause(status, body):
+    """The sentence a 401 earns beyond "refused", or "" for any other answer.
+
+    The API cannot tell a spent reply token from a wrong one, and it never sees which keys a
+    shell holds, so the CLI adds the one fact the other side lacks (#840). The token itself is
+    never part of it.
+    """
+    if status != 401:
+        return ""
+    kind, _name = sent_credential()
+    if kind == "agent token":
+        held = wake_key_carrying(CFG.get("WAKE_AGENT_TOKEN"))
+        if held is not None:
+            return (
+                f" It holds a wake key ({held}), and a wake key is a sender proof: it signs "
+                f"POST /threads/mint as X-Wake-Sender, and no route reads it as a bearer. Set "
+                f"this bot's agent token, or answer with the thread's reply token."
+            )
+    elif kind == "reply token" and "invalid reply token" in (body or ""):
+        return (
+            " A reply token answers one thread once: the reply that used it cleared it, so a "
+            "second answer on the same thread reads exactly this. Read the thread before "
+            "answering again; its lifecycle is in docs/doorbell.md."
+        )
+    return ""
+
+
 def api_refusal(status, body, what):
     """One refusal in the terms this bot can act on. "what" is what was asked for, already worded:
     "thread <id>", or "the thread list"."""
     if status == 401:
-        return (
-            f"the wake API refused the token in WAKE_AGENT_TOKEN (401) for {what}: it is not a live "
-            f"agent token for this bot."
+        kind, name = sent_credential()
+        if kind is None:
+            return f"the wake API refused {what} (401): this shell sent no credential for it."
+        live = (
+            "it is not a live agent token for this bot"
+            if kind == "agent token"
+            else "it is not this thread's live reply token"
         )
+        return f"the wake API refused the {kind} in {name} (401) for {what}: {live}.{refusal_cause(status, body)}"
     if status == 404:
         return f"the wake API answered 404 for {what}: it was never opened, or this bot is not one of its participants."
     return f"the wake API refused {what}: {status} {body}"
@@ -1594,7 +1671,9 @@ def reply(tid, text, source, notify, force, silent=False, notify_explicit=False,
                         )
                     return 0
                 audit("reply-refused", source, text, tid, "api", 7)
-                sys.exit(f"the wake API refused the reply to {tid}: {status} {answer}")
+                # One wording for both paths: a 401 names the credential this shell actually
+                # sent, and the sentence that explains it (#840).
+                sys.exit(api_refusal(status, answer, f"the reply to {tid}"))
         audit("reply-refused", source, text, tid, rc=4)
         sys.exit(
             api_thread_refusal(tid)

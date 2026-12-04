@@ -95,9 +95,12 @@ the API, so the two payloads cannot share one hint (issue #96).
   for a different thread is refused - `401 invalid reply token`, unless that
   thread's own state answers first (`409 thread closed`, `409 thread already
   answered`, `410 thread expired`) - and an expired token is `401 reply token
-  expired`. With `WAKE_TTL_HOURS=0` the thread has no TTL, so the token has
-  none either. `null` for a plain message and for a `reply`, which
-  nobody can answer. A bot with no agent token exports it as
+  expired`. A spent token and a wrong one read the same on purpose (`invalid
+  reply token`), so `wake --reply` adds the lifecycle to that line instead of
+  guessing further ([`protocol.md`](protocol.md)). With `WAKE_TTL_HOURS=0` the
+  thread has no TTL, so the token has none either. `null` for a plain message
+  and for a `reply`, which nobody can answer. A bot with no agent token
+  exports it as
   `WAKE_REPLY_TOKEN` and runs `wake --reply <id> "…"`; the CLI posts it to
   `POST /threads/<id>/reply` in a header, never in `argv`
   ([#93](https://github.com/Anxiety471/wake/issues/93)).
