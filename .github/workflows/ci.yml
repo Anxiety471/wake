@@ -1,7 +1,10 @@
 name: CI
 
 on:
+  # A branch push is checked once, by pull_request; the push event is only for main.
+  # A bare push: ran the whole matrix twice at the same SHA on every PR head (#850).
   push:
+    branches: [main]
   pull_request:
 
 permissions:

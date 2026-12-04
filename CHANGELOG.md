@@ -345,6 +345,16 @@ The version lives in `bin/wake_config.py` (`VERSION`) and is sent as `User-Agent
   command, so a deploy cannot write an env file the service will not start with
   ([#22](https://github.com/Anxiety471/wake/issues/22)).
 
+- **CI runs once per branch push instead of twice.** `.github/workflows/ci.yml` had a bare `push:`
+  beside `pull_request:`, so every push to a pull request branch started the whole 9-job
+  matrix twice at the same commit: 18 check runs for 9 jobs on PR #297 head `afbfbd56`, two runs
+  that had to be told apart by run id. The push event is now scoped to `branches: [main]`, so a
+  main push keeps its post-merge run and a pull request head is checked once, by `pull_request`
+  ([#298](https://github.com/Anxiety471/wake/issues/298)). The trigger pin in
+  `tests/test_ops_scripts.py` follows the same shape, so any other narrowing still fails: a
+  `pull_request` with `types:`, a `workflow_dispatch`-only block, or a push filter that drops
+  `main`.
+
 ### Fixed
 - **A verifier that never answered is not a refused token, and a silent host exit names its status
   (#703 follow-up).** The gate's `_sender_verified` answered `False` for any doubt, a refused
