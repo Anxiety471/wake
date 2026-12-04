@@ -444,11 +444,19 @@ class OpsFilesTestCase(unittest.TestCase):
         )
 
     def test_ci_runs_on_push_and_pull_request(self):
-        """#172: `on` was pinned to exist, not to what it holds. `on: workflow_dispatch:` alone kept
-        all 100 tests green, and a workflow that no push or pull request starts runs nothing at all:
-        GitHub shows an absent check rather than a green one, so the secret scan is off and nothing
-        in the suite notices. An inline `on: [push, pull_request]` leaves no block to read and fails
-        on the empty list, as the env pin above does for an inline map.
+        """#172, #298: `on` was pinned to exist, not to what it holds. `on: workflow_dispatch:` alone
+        kept all 100 tests green, and a workflow that no push or pull request starts runs nothing at
+        all: GitHub shows an absent check rather than a green one, so the secret scan is off and
+        nothing in the suite notices. An inline `on: [push, pull_request]` leaves no block to read
+        and fails on the empty list, as the env pin above does for an inline map.
+
+        The push event carries `branches: [main]` since #298. A bare `push:` beside
+        `pull_request:` ran the whole matrix twice at the same commit for every push to a pull
+        request branch (PR #297 head `afbfbd56`: 18 check runs for 9 jobs, two runs told apart only
+        by run id). A main push keeps its own run, and a pull request head is started once, by
+        `pull_request`. The exact block is still the pin, so every other narrowing fails: a
+        `workflow_dispatch`-only block, a `pull_request` with `types:`, or a push filter that
+        leaves `main` out.
         """
         lines = text(os.path.join(ROOT, ".github/workflows/ci.yml")).splitlines()
         inline = [line.strip() for line in lines if line.startswith("on:") and line.strip() != "on:"]
@@ -467,11 +475,12 @@ class OpsFilesTestCase(unittest.TestCase):
                 triggers.append(line.strip())
         self.assertEqual(
             triggers,
-            ["push:", "pull_request:"],
-            f"the workflow triggers are {triggers}: every push and every pull request has to start "
-            "CI, and anything narrower - workflow_dispatch alone, a `branches:` filter, a "
-            "`pull_request` with `types:` - leaves commits that no check ever sees. A trigger added "
-            "on purpose goes in this list in the same commit",
+            ["push:", "branches: [main]", "pull_request:"],
+            f"the workflow triggers are {triggers}: a main push and every pull request have to "
+            "start CI, and a push to a pull request branch must not start it a second time; "
+            "anything narrower - `workflow_dispatch` alone, a `pull_request` with `types:`, a "
+            "push filter without `main` - leaves commits that no check ever sees or doubles the "
+            "runs per push (#298). A trigger added on purpose goes in this list in the same commit",
         )
 
     def test_the_hostname_guard_is_not_a_no_op(self):

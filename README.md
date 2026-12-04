@@ -454,7 +454,7 @@ Tests are offline: a fake webhook server on 127.0.0.1 records every request; sta
 
 Run the suite as a non-root user. As root, the two `sg` fallback tests are skipped with a reason (root reads any file, so the fallback is never reached) and `run.sh` prints a note.
 
-CI (`.github/workflows/ci.yml`) runs the tests on Python 3.9 to 3.13, ruff, shellcheck, `compileall`, the secret scan, the changelog guard, the API suite and the threads e2e on every push and pull request. The changelog guard compares a pull request's base branch with the checkout, so a conflict resolution that deletes a released note fails instead of landing green. The test job fetches tags as well as history, because `tests/test_publish_checklist.py` compares the release line in `docs/PUBLISH-CHECKLIST.md` with the commit the tag points at. See [CONTRIBUTING.md](CONTRIBUTING.md).
+CI (`.github/workflows/ci.yml`) runs the tests on Python 3.9 to 3.13, ruff, shellcheck, `compileall`, the secret scan, the changelog guard, the API suite and the threads e2e on every push to `main` and on every pull request (a pull request branch push is checked once, by `pull_request`, not twice). The changelog guard compares a pull request's base branch with the checkout, so a conflict resolution that deletes a released note fails instead of landing green. The test job fetches tags as well as history, because `tests/test_publish_checklist.py` compares the release line in `docs/PUBLISH-CHECKLIST.md` with the commit the tag points at. See [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ## Changelog
 
