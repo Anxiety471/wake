@@ -2041,6 +2041,41 @@ class ApiThreadReplyTests(WakeTestCase):
         self.assertIn("409", r.stderr)
         self.assertIn("the asker cannot answer its own ask", r.stderr)
 
+    def test_a_wake_key_in_the_agent_token_is_named_as_the_cause(self):
+        """#840: a wake key and an agent token are both 43 random characters, so swapping them is
+        a 401 that reads like a dead credential. The shell holds the file, so it can say which."""
+        key = "webhook-key-0123456789abcdef0123456789abcdef"
+        with open(os.path.join(self.keys, "bot-engineer-0002.key"), "w") as f:
+            f.write(key + "\n")
+        self.api.status[self.UUID] = 401
+        self.api.error[self.UUID] = "unauthorized"
+        r = self.wake("--reply", self.UUID, "the answer", env=self.api_env(token=key))
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("agent token in WAKE_AGENT_TOKEN", r.stderr)
+        self.assertIn("bot-engineer-0002.key", r.stderr)
+        self.assertIn("X-Wake-Sender", r.stderr)
+        self.assertIn("no route reads it as a bearer", r.stderr)
+        for secret in (key, "webhook-key-0123456789"):
+            self.assertNotIn(secret, r.stdout + r.stderr)
+
+    def test_a_spent_reply_token_names_the_single_use_rule(self):
+        """#840: the API words a spent token the same way as a wrong one. The reply-token
+        lifecycle - answers once, then cleared - is the part the CLI can add without a guess."""
+        env = {
+            "WAKE_SOURCE": "bot:engineer",
+            "WAKE_API": self.api.base,
+            "WAKE_REPLY_TOKEN": "thread-token-abc",
+        }
+        self.api.status[self.UUID] = 401
+        self.api.error[self.UUID] = "invalid reply token"
+        r = self.wake("--reply", self.UUID, "the answer", env=env)
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("reply token in WAKE_REPLY_TOKEN", r.stderr)
+        self.assertIn("answers one thread once", r.stderr)
+        self.assertIn("docs/doorbell.md", r.stderr)
+        self.assertNotIn("WAKE_AGENT_TOKEN", r.stderr)
+        self.assertNotIn("thread-token-abc", r.stdout + r.stderr)
+
 
 def redirecting_server(origin):
     """A local server that answers every request with a 302 to the same path on `origin`."""
@@ -2603,6 +2638,22 @@ class ApiThreadReadTests(WakeTestCase):
         self.assertEqual(r.returncode, 1)
         self.assertIn("401", r.stderr)
         self.assertIn("WAKE_AGENT_TOKEN", r.stderr)
+
+    def test_a_401_names_the_credential_that_travelled(self):
+        """#840: the line blamed WAKE_AGENT_TOKEN for every 401, so a shell that sent a reply
+        token was pointed at a setting it never used."""
+        env = {
+            "WAKE_SOURCE": "bot:engineer",
+            "WAKE_API": self.api.base,
+            "WAKE_REPLY_TOKEN": "thread-token-abc",
+        }
+        self.api.get_status[self.UUID] = 401
+        self.api.error[self.UUID] = "invalid reply token"
+        r = self.wake("--thread", self.UUID, env=env)
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("reply token in WAKE_REPLY_TOKEN", r.stderr)
+        self.assertIn("answers one thread once", r.stderr)
+        self.assertNotIn("WAKE_AGENT_TOKEN", r.stderr)
 
     def test_an_unreachable_api_is_not_a_missing_thread(self):
         """A network failure must not read as "this thread does not exist"."""

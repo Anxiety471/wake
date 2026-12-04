@@ -67,6 +67,14 @@ Order messages that came from different threads by `createdAt`, never by seq.
 report can cite either the line or the audit. An answer written to the local thread store has no API
 receipt, and its line names the thread instead.
 
+A `401` on an answer names the credential the CLI actually sent, because the two answer credentials
+fail for different reasons. A refused agent bearer says so, and when the value is a wake key this
+shell holds, the line names that file: a wake key signs `POST /threads/mint` as `X-Wake-Sender`, and
+no route reads it as a bearer. A reply token refused as `invalid reply token` adds the one fact the
+API cannot: the token answers one thread once, and the reply that used it cleared it, so a second
+answer on that thread reads exactly like a wrong token. The lifecycle is in
+[`docs/doorbell.md`](doorbell.md). Neither line prints the credential.
+
 ## Registry: `bots.tsv`
 
 Tab-separated, 4 or 5 columns, other lines ignored:
