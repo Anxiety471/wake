@@ -207,7 +207,7 @@ keep saying `activating`. With the wider window it reaches `failed`, where
 ```sh
 systemctl is-active wake-api                      # active
 curl -fsS http://127.0.0.1:3001/health            # {"ok":true} - the check runs SELECT 1
-sudo -u postgres psql -d wake -tAc "select count(*) from schema_migrations"   # 14, one per file in apps/api/src/migrations
+sudo -u postgres psql -d wake -tAc "select count(*) from schema_migrations"   # 15, one per file in apps/api/src/migrations
 sudo journalctl -u wake-api -n 20 --no-pager
 sudo grep -n '<generated' /etc/wake/api.env       # must print nothing
 sudo journalctl -u wake-api | grep -c 'migrations directory not found'        # 0

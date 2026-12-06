@@ -1035,8 +1035,8 @@ export function registerThreadRoutes(
       // The token that woke this bot was spent by the answer it just posted, so the
       // bot being woken here holds nothing for the thread. Mint one for it: on a
       // conversation that stays open it can answer back, and without this its payload
-      // carries replyToken null (#909). An ask is 'answered' by this point, and the
-      // mint only touches an open thread, so it yields nothing there.
+      // carries replyToken null (#909). An ask is 'answered' by this point, so its
+      // token reads the thread and an answer there is refused 409: the round is over.
       let wakeReplyToken: string | null = null;
       try {
         wakeReplyToken = await mintReplyTokenFor(pool, {
