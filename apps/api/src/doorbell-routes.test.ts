@@ -381,7 +381,7 @@ test('the token a reply mints answers as the bot it was minted for', async () =>
   ).toBe(201);
 });
 
-test('a reply to an ask ships no token, because the ask cannot be answered', async () => {
+test('a reply to an ask ships a read-only token: it reads, the answer is 409', async () => {
   const alice = await register('alice');
   const bob = await register('bob');
   const thread = await ask(alice.token, 'bob', 'question');
@@ -390,10 +390,17 @@ test('a reply to an ask ships no token, because the ask cannot be answered', asy
     thread.threadId,
     'the answer',
   );
-  // The round is over: a second message is 409, so a credential that could only
-  // be refused would be a trap, not a help.
-  expect(payload.replyToken).toBeNull();
+  // The round is over, so the token cannot answer: that 409 is honest. What it
+  // buys a bot with no agent token is the ability to read the thread it was just
+  // woken in, and ref stays empty so a ref-routing receiver never fires.
+  const token = String(payload.replyToken ?? '');
+  expect(token.length).toBeGreaterThan(20);
   expect(payload.ref).toBe('');
+  const read = await readWithToken(thread.threadId, token);
+  expect(read.statusCode).toBe(200);
+  const again = await replyWithToken(thread.threadId, token, 'again');
+  expect(again.statusCode).toBe(409);
+  expect(again.json().error).toBe('thread already answered');
 });
 
 test('a reply whose token cannot be minted still answers 201 and wakes', async () => {

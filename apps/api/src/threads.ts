@@ -351,6 +351,16 @@ async function consumeReplyToken(
     if (row.token_expired) {
       return { ok: false, status: 401, error: 'reply token expired' };
     }
+    // An ask that has been answered says so plainly: a replay of the token that
+    // answered it, and a spent token replayed by the side that now holds a fresh
+    // one, are both that same fact. Without this the answer would read 'the asker
+    // cannot answer its own ask', which blames the bearer for being the asker.
+    if (
+      row.kind === 'ask' &&
+      (row.status === 'answered' || row.last_seq >= 2)
+    ) {
+      return { ok: false, status: 409, error: 'thread already answered' };
+    }
     if (row.holder_id !== null) {
       const denial = refused(row, row.holder_id);
       if (denial !== null) {
@@ -536,11 +546,13 @@ export async function createThread(
   }
 }
 
-// Mint a fresh reply token for one bot on an open conversation (#909). The opener's
-// token is spent by the answer that used it, and the route refuses the asker of an ask,
-// so the recipient of a reply is the one who can act on it: it needs a token of its own.
-// Scoped like every other one: sha256 on the thread row, the holder beside it, and the
-// thread's TTL. A thread past its TTL gets none, so an expired thread mints nothing.
+// Mint a fresh reply token for one bot on a live conversation (#909). The token that woke
+// the replier is spent by the answer it posted, so the bot a reply wakes holds nothing for a
+// thread it is now part of. It gets a token of its own: to read the thread it was woken in,
+// and - in a conversation that stays open - to answer. On an ask that token still reads and
+// cannot answer, because the answer already closed the round; that 409 is the honest outcome,
+// and the credential is what lets a bot with no agent token read the thread at all.
+// Scoped like every other one: sha256 on the thread row, the holder beside it, the thread's TTL.
 async function mintReplyTokenFor(
   query: Pick<Pool, 'query'> | Pick<PoolClient, 'query'>,
   input: {
@@ -559,7 +571,6 @@ async function mintReplyTokenFor(
               ELSE clock_timestamp() + make_interval(hours => $4)
             END
       WHERE id = $1::uuid
-        AND status = 'open'
         AND (
           $4::integer IS NULL
           OR updated_at >= clock_timestamp() - make_interval(hours => $4)
