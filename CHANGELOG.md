@@ -369,6 +369,937 @@ The version lives in `bin/wake_config.py` (`VERSION`) and is sent as `User-Agent
   its own ask". `ref` and the hint in `detail` are unchanged, so a receiver that routes on `ref` cannot
   answer a reply and start a loop. A mint that fails is logged and costs the token, never the reply.
 
+- **`deploy/README.md` §5 expected 13 migration rows; there are 14.** The verify step's
+  `select count(*) from schema_migrations` still carried the count from before
+  `013_thread_reply_token.sql`, so the 2 Dec deploy read 14 against a line that said 13. The
+  line now says 14, names the file set it is compared with, and says what a lower number
+  means: `/health` is `SELECT 1`, so it stays green while a table is missing.
+
+- **`deploy/README.md` §5 explained only a lower migration count (#862).** The verify step
+  already said what a lower `count(*)` means; a higher one was undocumented, and it is not a
+  failed deploy: `schema_migrations` is keyed on the filename and the runner only ever
+  inserts, while the §3 `rm -f` deletes files, never rows, so a renamed or removed migration
+  leaves its old version behind. The step now says so, shows the two commands that compare
+  the rows with the file set, and warns that a row removed while its file is still installed
+  runs that file again at the next boot.
+
+- **A verifier that never answered is not a refused token, and a silent host exit names its status
+  (#703 follow-up).** The gate's `_sender_verified` answered `False` for any doubt, a refused
+  connection, a timeout, a 5xx and a body that was not an answer included, and the caller worded
+  every `False` as "the sender proof for <bot> was refused". A reader that never answered judged
+  no token, so `bin/wake` told the reader to rotate a live `WAKE_SENDER_TOKEN`: the same
+  wrong-component blame #703 removed, with the loopback API down as the trigger. A reader that
+  does not answer now raises `VerifierSilent`, and the gate refuses with a distinct sentence that
+  never says the proof was refused, which the CLI passes through untouched; a 4xx and a redirect
+  stay refusals of the token, as `deploy/gate/README.md` documents. Separately, an append whose
+  host command exited non-zero with no bytes printed only `cannot write thread <id>: `, a
+  sentence that stops at the colon and reads as if the store had vanished; it now names the exit
+  status (`the host command exited 3 without a message`). The gate artifact changed, so the
+  sha256 in the #611 note above identifies the bytes as first shipped, not this revision: the
+  current `deploy/gate/rakazo-wake-gate.v12` is sha256
+  `e913418f16203bd5f24eb4a1187dc47e2d70bd87923a07961254e41b2dde7074`.
+  ([#703](https://github.com/Anxiety471/wake/issues/703))
+
+- **A refused sender proof blames the token, not the gate (#703).** On a store append that
+  carries a proof, the CLI added "this host's gate does not know the proven-append route: install
+  the gate that ships with this wake" to any failure, so a 401 from a bad or absent sender token
+  read as an out-of-date gate. The gate the fleet runs does know the route: it answers a refused
+  proof against the token minted for that bot. `append_refusal()` now words a refusal as the
+  credential it is (`WAKE_SENDER_TOKEN` is bad, revoked, or minted for another bot), drops the
+  store-mode sentence that never applied, and keeps the install hint only for a gate that refuses
+  the op itself - v12's "refused (not a wake-store op)" or a shell that has no such command - which
+  is the one case where it is true. Every other failure, an io error or a size cap included, is
+  passed through as the gate worded it: a proof in hand does not make every failure a refusal of
+  that proof
+  ([#703](https://github.com/Anxiety471/wake/issues/703)).
+
+- **A reply line names the message it created (#293).** A `seq` is a position inside one thread, so
+  two threads share every number and a seq quoted on its own cannot be looked up. `wake --reply` to
+  an API thread printed only the seq; the line now reads
+  `replied on thread <id> through the wake API (message <messageId>, seq <seq>)`, and the reply's
+  audit row keeps the same `messageId` and `seq`. An API that answers without a `messageId`, or with
+  an empty one, still gets one clean line, just with the seq alone. `docs/protocol.md` states the
+  citation rule and `docs/agent-skill/SKILL.md` tells an agent to quote the id
+  ([#293](https://github.com/Anxiety471/wake/issues/293)).
+
+- **A bot's API reply carries its sender proof, so the ring is delivered (#582).** `bin/wake
+  --reply` on a thread the API opened posts to `POST /threads/:id/reply` with its agent token or
+  the thread's reply token and nothing else. The API forwards a sender proof to the edge only for
+  a bot caller that names itself, and Rakazo refuses an unproven bot claim once
+  `WAKE_SENDER_REQUIRED=1`, so every bot-originated answer was refused 401 `sender_unverified` at
+  the ring while the message itself was stored. `api_reply()` now also sends
+  `X-Wake-Sender: <botId>:<token>` when the platform exported both `WAKE_SENDER_BOT_ID` and
+  `WAKE_SENDER_TOKEN` into the run. Neither setting, no header, and the wake is refused exactly
+  as before; the reply token never stands in for a proof. The host still needs the wake-api
+  build that forwards the header (TASK-575) before this changes a delivery.
+
+- **The API labels a wake by the caller's kind and forwards the sender proof (TASK-575).** Every
+  doorbell payload said `source: bot:<from>`, including for the public `mcp` identity, which is not
+  a bot. Rakazo refuses a payload that claims a bot without a proven sender once
+  `WAKE_SENDER_REQUIRED=1`, so every wake from `mcp` was refused and stored as undelivered. The
+  payload's `source` is now `bot:<name>` only for a bot caller; any other caller is `agent:<name>`
+  with `fromAgent` set to its name, and `fromBotId` is never sent. The caller's `x-wake-sender`
+  header is forwarded to Rakazo only when it is a bot's proof for its own bot: the shape is checked,
+  the bot id it names must be the one this API rings for that caller, and the MCP identity never
+  forwards one. Anything else is dropped without a new status code, and Rakazo's refusal shows in the
+  delivery report. A proof that is sent and dropped is logged at info as `sender proof dropped`,
+  with its reason (`kind`, `shape`, `no_target` or `mismatch`), the caller's name and its kind; the
+  header, and no part of it, is ever logged. The API does not verify the token, and it is redacted
+  from request logs. A bot caller that sends no proof, such as the reply path `bin/wake` uses today,
+  still stores its message, but Rakazo refuses that ring until the CLI sends the header. This PR
+  does not change the host: wake-api must be redeployed before the fix reaches production.
+
+- **A wake that was sent leaves a line saying so, and one that was refused says that too (#521).** `audit()` was called only for an ask, a reply and a silent queue, so the plain `wake <bot> "...` path wrote nothing at all: a missing line could not tell a delivered wake from one that never ran, and the same silence covered `--list --ping`, `--all` and both picker forms. `send()` now takes `audit_cmd` and records both branches, the delivered one with the API's `messageId` and `seq`, and the five plain call sites ask for it. `ask()` records through the same call, so a refused ask writes `ask-refused` instead of exiting before its line, which the log's own docstring already promised.
+
+- **A dry-run ask claims a bot identity the same way a silent wake does (#499).** `--no-send`
+  prints what it would send and posts nothing, but it still appends the thread to the shared store,
+  where the record's `from` is the sender label and nothing checked it. On a host with
+  `WAKE_SENDER_REQUIRED=1` a `--source bot:...` dry run is now refused like a silent one - exit 1,
+  nothing appended, `ask-refused` in the audit log - while a human, skill or harness label still
+  records as before.
+
+- **`mcp-verify.py` cannot turn an env file into a bearer token.** Pointed at
+  `/home/hitori/.config/wake/mcp.env` instead of the bare `/etc/wake/mcp-token`, it took the whole
+  two-line file as the token, and `http.client` quoted the header back in its `ValueError`, printing the
+  live value into the transcript (2026-11-29). The file is now read as bytes and must hold exactly one
+  header-safe token before a request object exists; the misuse exits 1 naming the file, and the only
+  thing a run prints about the token is its sha8 and length.
+
+- **A fan-out command is quiet again.** The tone follows the sender, so `--update --ping` and `--all`
+  run by a person carried `silent: false`: a ping started a run and posted a chat line on every bot,
+  and a broadcast did the same, while the help and the README call the ping quiet. Both call sites now
+  send `silent: true` unless the machine pins a tone (`WAKE_SILENT=1`/`0`) or the caller passes
+  `--chatty`.
+
+- **An inbox that exists and cannot be read is a failure, not an empty queue.** Returning the command's
+  status fixed a refused host route, but `cat` discards its stderr, so a file this account may not open
+  still exited 1 with nothing said and was read as an empty queue: the same silent failure one layer
+  down. The local read route now names it - the inbox exists and is unreadable, so the bridge exits 1
+  with `permission denied`. A missing inbox is still an empty one, and the host route is unchanged.
+
+- **A refused inbox read is a failure, not an empty queue** ([#101](https://github.com/Anxiety471/wake/issues/101)).
+  `wake-inbox-io read` discarded the status of the command it ran, so when the host gate refused the read
+  the bridge exited 0 and printed nothing: a session whose reads had stopped working polled an inbox that
+  would never fill, and every reply to it vanished while the caller believed the queue was just quiet. A
+  read now returns that status and prints the gate's message, while a `cat` on a missing inbox is still
+  an empty inbox and exits 0.
+
+- **The eslint config control runs in the job that has eslint, and skipping it there is a failure.** The
+  live check that `eslint.config.js` still reports an unused parameter skipped in every CI job: the `test`
+  jobs have no `node_modules`, and the `api (bun)` job, the one with it, did not run that module. The
+  `api (bun)` job now runs `tests/test_linter_configs.py` through `tests/run_module_strict.py` with
+  `WAKE_REQUIRE_LINTERS=1`, so a missing `node` or `node_modules/eslint` fails the step and names what is
+  missing. A developer checkout without `node_modules` still skips. `tests/test_ops_scripts.py` pins the
+  new step by position, name, env and run string ([#260](https://github.com/Anxiety471/wake/issues/260)).
+
+- **A co-author trailer no longer reds the default branch with the machine's own user.** The squash
+  merge of #256 copied the branch commit's author identity, which a commit made on a fleet machine
+  writes as its own user at the host, into a Co-authored-by trailer, and the scan failed the default
+  branch at e9155061 on it - so every branch cut from it started red. It is an infrastructure
+  identity, not a person's mailbox, so the scan masks it: the mask names the user and not the host,
+  because this repository is public and names no real host, and it matches only inside a co-author
+  trailer's brackets - the same address written into a tracked file is still a leak and is still
+  reported. Four tests in tests/test_scrub_check.py hold both directions, and the trailers the
+  owner's and a bot's addresses arrive in keep their own rules
+  ([#258](https://github.com/Anxiety471/wake/issues/258)).
+
+- **The interrupt test fails on the interrupt, not on a 20 s clock.** `wake-wait`'s interrupt case
+  read the exit with `communicate(timeout=20)`, so a slow runner that put the exit past 20 s got
+  `subprocess.TimeoutExpired` (run 45059940486, Python 3.9) - a fact about the clock, not about the
+  trap - and passed on a re-run, which is how a check teaches people to ignore it. The test now waits
+  for the process to leave: through the stub's second call for the baseline, and after the `SIGINT`
+  until the wait's own `--timeout` plus headroom runs out, and it asserts the exit it got. A trap
+  that never fires fails with the code wake-wait came back with ("the interrupt did not end the
+  wait: ..."), and an interrupt the runner ignores can no longer be reported as a timeout with no
+  bearing on wake-wait ([#223](https://github.com/Anxiety471/wake/issues/223)).
+- **The api job's job-level `env`, `services` and `runs-on` are pinned by value.** Dr. Eggbot's
+  non-blocking finding on #232 (review 6045430138): the api job pin read every step's body, keys and
+  `with:` values, but not `TEST_DATABASE_URL`, the postgres service image, ports and health check, or
+  the runner, so each of them could change with the pin at 75 OK. `TEST_DATABASE_URL` is the connection
+  the suite uses and the image decides the postgres version it runs on, so a change to either changed
+  what the job proves while every step stayed green. The pin now reads those values and names the one
+  that moved in its failure; `tests/test_ops_scripts.py` holds it
+  ([#255](https://github.com/Anxiety471/wake/issues/255)).
+
+- **A bot's mailbox is no longer read as a leaked address, so a squash merge cannot red `main` with one.**
+  `main` at `b80e7ee` failed `scripts/scrub-check.sh --history-head` on a co-author trailer the
+  squash merge of #245 copied out of its branch: a bot's address at the instance's own agent domain, the
+  same shape #248 fixed for the owner's own address, and every branch cut from `main` inherited the red -
+  #220 and #227 both failed the job on it within minutes. An address at a `.trade` domain is one of the
+  instance's own identities, so the scan masks it per match, anchored on the end of the domain like the
+  noreply mask: a live address on a longer domain after it is still reported, and the line is never
+  skipped whole, so a key sharing it is still scanned. Five tests in `tests/test_scrub_check.py` hold
+  both directions, including the longer-domain and same-line-secret cases, and the guard names no host:
+  it matches the suffix, because this repository is public and keeps real hosts out of the tree
+  ([#253](https://github.com/Anxiety471/wake/issues/253)).
+
+- **The owner-address mask anchors both ends of the address.** The follow-up to the note above: a
+  local part in front of the owner's address is a different mailbox, and the mask only anchored the
+  end, so `someone.` + that address was blanked too. Both ends are anchored now, like the noreply
+  mask, and four more tests in `tests/test_scrub_check.py` hold the neighbours that must keep
+  failing: a longer local part before, a live address after, a live address beside, and a key on
+  the same line ([#248](https://github.com/Anxiety471/wake/issues/248)).
+
+- **`main`'s own secret scan no longer fails on the owner's address in a co-author trailer.**
+  `main` at `7f739c5` failed `scripts/scrub-check.sh --history-head` on the squash merge of #241,
+  which carried a `Co-authored-by:` trailer with the owner's own address: `6cd1f7a` was authored
+  with an address no GitHub account owns, so the trailer was printed as an email hit, and every
+  branch cut from `main` inherited it - #247, #239, #232 and every new pull request failed that job
+  with every other check green. The address is his public identity, the same one the author lines
+  this scan already skips carry; the scan reads commit bodies, which is why a trailer reaches it at
+  all. `scripts/scrub-check.sh` now masks it per match, anchored on the end of the address like the
+  GitHub noreply mask, so the rest of the line is still scanned and a live address on a longer
+  domain after it still fails. Two tests in `tests/test_scrub_check.py` hold both directions
+  ([#248](https://github.com/Anxiety471/wake/issues/248)).
+
+- **A reply flag the route cannot honour is refused, not dropped.** `wake --reply --no-ring` promised no
+  ring and `--silent` promised no run, but an id the API minted (`ref: api-thread:<id>`) is answered by
+  `POST /threads/<id>/reply`, which always rings the asker: its doorbell payload carries no `silent` field
+  (`apps/api/src/doorbell.ts`), so both flags were accepted and silently ignored, and the asker was rung by a
+  reply that said nobody would be. Both are now refused before anything is posted, audited `reply-refused` rc 8,
+  and `--chatty` there says the reply is loud already. `--notify` with `--no-ring` is refused as a
+  contradiction instead of letting `--no-ring` win, and `--no-ring` without `--reply` is refused too.
+  `ApiThreadReplyTests` and `SilentDeliveryTests` pin each refusal, including that a refused flag posts nothing
+  ([#382](https://github.com/Anxiety471/wake/issues/382)).
+
+- **A thread append into a store file owned by another user is no longer refused, and a refusal names the thread and the path.** The host sets `fs.protected_regular = 2`, and `rakazo-wake-gate` passed `O_CREAT` on every append, including when the file already existed. The store is `3770 root:wake` (setgid + sticky) and the gate runs as `wakeops`, so an `O_CREAT` open of a file owned by neither the caller nor the directory's owner is refused with `EACCES`: eleven store files belong to `hitori`, because a host-side `wake` writes as the user who runs it, and every append into one of them failed. `journalctl -t wake-gate` names eight refused appends in a burst on 2026-11-22 05:29-05:36 and one at 00:18:37, twelve seconds after a host-side client created `11230018-4953.jsonl` as `hitori` (its birth time is 00:18:25) (four more are on 2026-11-16, before the window these numbers cover); each line is a bare `wake-gate refuse thread append errno=13`, with no thread id and no path. In that burst the gate accepted 173 operations and not one of them was an append - 168 `thread read`, 4 `thread store read`, 1 `thread list` - so the eight refusals were the only writes attempted; appends into files owned by `root` (the directory's owner) or by `wakeops` were not affected. A scratch store of the same shape reproduced it by name (v11 refused, the same open without `O_CREAT` appended the line and kept the owner). Gate **v12** opens an existing file without `O_CREAT`, retries once with it when the file vanished between `lstat` and `open`, and keeps creating a new thread at 0660; a refusal now reads `wake-gate: io error: Permission denied (errno=13, key=<thread>, target=<path>)` and the journal line carries the same three fields, so the next loss names its thread. A `None` `strerror` no longer prints as `(None)`. `GateAppendOwnershipTests` in `tests/test_gate_shapes.py` holds the flag contract - the append route and the marker write, the refusal's stderr and its journal line - against a staged gate and fails on v11 ([#221](https://github.com/Anxiety471/wake/issues/221)). It skips wherever no gate is staged, which is every CI job while the gate still lives outside the repository, so CI green is not evidence for this contract yet.
+
+- **A standing allowlist entry no longer reds every change between its commit and its deletion.** #321
+  failed the guard on any entry the base carried that matched no line the base loses, which is also the
+  shape of a permission whose deletion has not happened yet. Measured at `2bc9452`: committing one entry
+  left `LiveRepositoryTestCase` at Ran 3 OK, and one unrelated commit on top with the entry still
+  standing took it to `FAILED (failures=1)`, `1 allowlist entry/entries inherited from HEAD~1 match no
+  line this base loses`, while `scripts/changelog-guard.sh origin/main` on the same tree was clean, rc 0.
+  The pull_request run has the same shape: `ci.yml` runs the guard with the pull request's base sha, so
+  a base that carries a standing permission reds a pull request that touches nothing, and a test-only
+  change cannot close that. An inherited entry now fails only when it is provably spent - the base no
+  longer carries the line it permits to delete, so the change it allowed has merged - and while the base
+  still carries that line it is printed as a NOTE, so it is still named in every run and removed when
+  its deletion merges. `LiveRepositoryTestCase` compares `git merge-base origin/main HEAD` with `HEAD`,
+  the base the CI step compares, instead of `HEAD~1`, and skips where `origin/main` is absent. The guard
+  now prints the two revisions it compares, and the test asserts that line against the merge base and
+  `HEAD`, so the choice is pinned where it is made: dropping the base argument at the call site, or
+  passing the head as the base, used to leave the module at 48 OK
+  ([#240](https://github.com/Anxiety471/wake/issues/240)). A date is the one staleness marker that needs
+  no network: `# expires: YYYY-MM-DD` in an entry's reason fails the guard once the day is past, and a
+  marker written any other way (`# Expires:`, or no colon) is now refused as unreadable rather than
+  read as a reason comment - an unread marker used to leave the entry standing forever. `CONTRIBUTING.md`
+  and this allowlist header state the rule that replaced #321 and document the marker.
+
+- **The `CHANGELOG.md` guard now judges the push, so a merge cannot drop a note in silence.** It ran
+  only on `pull_request`, against `github.event.pull_request.base.sha`, and every push took the "not
+  a pull request; nothing to compare" branch and passed, so the merge commit that puts a deletion on
+  `main` was never read by anything. GitHub also does not re-run a pull request's checks when the
+  base branch moves, so a pull request whose CI ran before the guard existed - #212 at base
+  `dddefca8`, before #209 merged - showed a green that said nothing about deletions: the guard run
+  by hand at the merge result named 13 dropped lines and rc 1, while the merge itself is clean
+  ([#218](https://github.com/Anxiety471/wake/issues/218)). The `lint` job now compares a push to
+  `main` with the tip that ref had before it, `github.event.before`, so the merge commit on `main`
+  is judged by the rules the pull request arm applies: a listed line passes and is reported,
+  anything else fails. The arm reads `main` only. A branch push carries the branch's own commits, so
+  judging it there failed a branch for rewording a line the branch itself added, which the rules
+  allow: measured on a real commit, #217's `ebbb590` drops 3 lines its parent `924ea5d` carries and
+  `main` does not, rc 1 under this arm, and the same push is the named skip once the arm reads
+  `main` only. A branch therefore stays judged
+  by its pull request, against the base it merges into, which is the only revision that says
+  anything about `main`; the skip names the ref it passed on. A tip that cannot be fetched fails
+  the step instead of passing, because a pass there would report a comparison that never ran, and a
+  ref with no previous tip - 40 zeros, or none reported - is named as nothing to compare rather
+  than passed in silence. `PushArmRunsTestCase` executes the step's own `run:` block in a throwaway
+  repository: a merge push to `main` that drops a released line is rc 1 with that line named, a push
+  that only adds is rc 0, a feature-branch push that drops a line is the named skip and claims no
+  comparison, a pull request ref still compares and fails, a 40-zero tip is the named skip, a push
+  with no reported tip says so in its own words, and an unfetchable tip is rc 1. Against the
+  previous wiring the merge-push cases fail with "not a pull request; nothing to compare", so the
+  test holds the wiring rather than the prose. The pull request arm still compares its own base, so
+  a green on an old base stays a statement about that base only.
+
+- **The `CHANGELOG.md` guard's push arm reads the default branch, so a rename cannot disarm it.**
+  The arm compared `$REF` with the literal `refs/heads/main`, so renaming the default branch sent
+  every push to that branch down the skip, with a line that read exactly like the intended
+  feature-branch skip while the test holding the arm stayed green on the spelling. The event names
+  the default branch, so the step reads `github.event.repository.default_branch`, matches
+  `refs/heads/$DEFAULT_BRANCH`, and names it in the skip; an event that names no default branch is
+  rc 1 with its own message instead of falling back to `main`, which would be the same silent skip
+  one rename later ([#229](https://github.com/Anxiety471/wake/issues/229)).
+
+- **A suppression inside a linted file is pinned, so one comment cannot silence a whole check.** #185 closed the
+  config files a linter loads on its own; a suppression comment is the same trust boundary one level
+  in, and nothing read it. At `e4ca592` a standalone `# ruff: noqa` anywhere in a test file left
+  `ruff check .` at "All checks passed!", rc 0, with a real F821 further down the file (the whole
+  suite at 489 OK), a bare `# noqa` on that offending line did the same for one line, a
+  `# shellcheck disable=SC2154` above a real `SC2154` in `scripts/scrub-check.sh` took the shipped
+  shellcheck step from rc 1 to rc 0, and `# fmt: off` at line 1 hid a misformatted file from
+  `ruff format --check .`. Three more spellings ruff honours did the same at the first head of this
+  branch: `# yapf: disable` at line 1 left `ruff format --check .` at rc 0 with the file
+  misformatted (rc 1 with the comment removed), `# isort: skip_file` - and the same directive
+  written `# ruff: isort: skip_file`, and `# isort: off` with no `on` closing the block - took a
+  real I001 to rc 0, and `# ruff: disable[F821]` / `# ruff: ignore[F821]` took a real F821 further
+  down the file to rc 0. `tests/test_inline_suppressions.py` reads the comments out of the files
+  the two linters actually read - `tokenize` for python, so a directive quoted in a docstring is not
+  one, and line by line for shell, where the directive must begin its line as shellcheck requires -
+  and refuses a file-level `# ruff: noqa` / `# flake8: noqa`, a `noqa` that names no code, the
+  `# fmt:` and `# yapf:` formatter directives, the `# isort:` / `# ruff: isort:` import-order
+  directives, a `# ruff: disable[CODE]` / `enable[CODE]` / `ignore[CODE]` rule switch, and a
+  `# shellcheck disable=` that names more than one code or carries no justification. The tree's own
+  21 code-scoped suppressions pass unchanged, and the two shipped shellcheck directives are listed
+  by path and line, so a new one is a deliberate edit to the pin
+  ([#191](https://github.com/Anxiety471/wake/issues/191)). The `api (bun)` job runs a third linter
+  over the same tree, and its directives were unpinned the same way: at `ab6e0e8`, with eslint
+  10.15.0 from the repo's own lockfile, a `.ts` file whose only defect is a real
+  `@typescript-eslint/no-unused-vars` takes `eslint apps` to rc 1, and one `/* eslint-disable */`
+  line on top takes it to rc 0 with `suppressedMessages: 1`, while this module read no `.ts` file at
+  all. It reads them now, one character at a time past strings, template literals and regular
+  expressions, and refuses, on every line that reader reads, the block `/* eslint-disable */`, a
+  `-line` / `-next-line` form that names no rule, an inline `/* eslint <rule>: <value> */` that is
+  anything but that rule raised to `error`, and `prettier-ignore`, which exempts the next node from
+  the `prettier --check` half of the same job. The value arm reads the whole value, not its
+  severity: a rule below `error` exits 0 on a warning, so `"warn"` disarms the step as surely as
+  `"off"`, and a list that carries options keeps `error` while reconfiguring the rule - measured,
+  `["error", {"varsIgnorePattern": ".*"}]`, `["error", {"args": "none"}]`,
+  `["error", {"caughtErrors": "none"}]` and `["error", "smart"]` each left a real error at rc 0 -
+  so moving the options into `eslint.config.js` is not the way out either: that file is read for
+  directives only, so a rule entry carrying options sits outside the pin
+  ([#208](https://github.com/Anxiety471/wake/issues/208)), and the inline comment stays
+  `<rule>: error`. The scanner also reads `++` and `--` as the values they yield, because
+  `return counter++ / 2; /* eslint-disable */` was read as one regex and the directive vanished.
+  Each rule is read on its own, one pair per top-level comma, so a legal
+  `/* eslint no-console: error, eqeqeq: error */` passes - eslint reported both rules at rc 1,
+  while the pin refused it as `no-console` carrying options - and a comment whose second rule
+  carries options is blamed on that rule
+  ([#204](https://github.com/Anxiety471/wake/issues/204)).
+  A rule-scoped `// eslint-disable-next-line <rule>` stays legal, the same shape as
+  `# noqa: E402` ([#196](https://github.com/Anxiety471/wake/issues/196)). It has one measured
+  limit, recorded rather than glossed: it decides whether `/` starts a regular expression from the
+  previous character alone, and JavaScript does not decide it there, so three shapes still hide a
+  directive - a property named after a keyword then a division (`record.in / 2`), a regex holding a
+  quote after `)`, and a regex holding `/*` after `}`, each measured at rc 0 with a real
+  `no-unused-vars` behind it
+  ([#205](https://github.com/Anxiety471/wake/issues/205)).
+
+- **The JavaScript directive reader is the parser eslint itself uses, and the scanner is the
+  fallback it always was.** The note above that says the reader reads one character at a time is
+  the scanner's description now, not the reader's. The pin used to decide whether `/` opens a
+  regular expression from the previous character alone, and JavaScript does not decide it there: a
+  property named after a keyword then a division (`record.in / 2`), a regex holding a quote after
+  `)`, and a regex holding `/*` after `}` each hid a real `/* eslint-disable */` from it, measured at
+  `7f739c51` with eslint 10.15.0 from the repo's own lockfile: rc 1 with one real
+  `@typescript-eslint/no-unused-vars` behind the directive, rc 0 with it
+  ([#205](https://github.com/Anxiety471/wake/issues/205)). `scripts/js-comments.mjs`
+  asks `@typescript-eslint/parser` - through the `typescript-eslint` devDependency the tree already
+  installs, so no new dependency - for a file's comments, `parseForESLint` with the file's own path
+  so its extension decides how it parses, and the pin reads all 39 tracked JS/TS files in one node
+  process. The character scanner stays where `node_modules` is missing - the Python test matrix has
+  none - and as the reader for a single file the parser cannot parse, and the module docstring now
+  names both readers' limits instead of one: the parser needs `node` and `node_modules`, and the
+  scanner still misses those three shapes and can over-report a `//` in JSX text.
+  `CommentReaderParityTest` reads every tracked JS/TS file with both readers and fails on any
+  comment they disagree about - 272 comments, identical line, text and block on the tree today -
+  and on a tracked file the parser cannot parse, so the per-file fallback cannot narrow the pin
+  quietly. Each of the three shapes, and the own-line block directive shape 3 hides past the end of
+  its code line, has a fixture with a real `no-unused-vars` behind it and a control without the
+  directive, measured against the real eslint in `api (bun)`, while the scanner's own test asserts
+  the gap rather than dropping the fixture, so a boundary that moves has to move the docstring with
+  it.
+
+- **A `*.jsonl` directory or a dangling `*.jsonl` symlink no longer turns a quiet inbox into a
+  store error.** The empty answer's confirmation asked only whether a listed name ends in
+  `.jsonl`, so `mkdir stray.jsonl` in a store holding no records answered `cannot read the thread
+  store`, exit 1, and sent the reader to `WAKE_HOSTOPS` and permissions that were fine. The
+  confirmation asks `ls -F` now and reads each entry's type mark: the store read keeps only
+  regular files (`[ -f "$f" ] || continue`), so a directory, a dangling symlink, a fifo or a
+  socket under a thread's name is an entry it was right to leave out, and only a regular thread
+  file the read did not return still means the store could not be entered (#177). The marked
+  listing is a new command shape, so a gate that predates it refuses the call and the plain
+  `ls <store>` question is asked instead - the answer #177 shipped, which keeps a quiet store
+  quiet and an unenterable one loud. `tests/test_gate_pins.py` pins the new shape, and the tests
+  build every shape: a `*.jsonl` directory, a dangling symlink, a fifo and a socket, the
+  gate-refused fallback, and a `threads` that is an executable regular file, whose `*` mark is
+  what `entry_name` is for ([#186](https://github.com/Anxiety471/wake/issues/186)).
+- **The files the linters read for themselves are pinned.** `lint`'s workflow was pinned by value
+  (#174, #178, #182), its tool configuration was not: at `33578c5` one line in `[tool.ruff]`,
+  `extend-exclude = ["tests"]`, left `ruff check .` at "All checks passed!" with a planted F821 in
+  `tests/test_wake.py` (26 files read became 12) while both lint pins and the whole suite stayed
+  green, and a root `.shellcheckrc` reading `disable=all` silenced the shipped shellcheck line.
+  `tests/test_linter_configs.py` reads `pyproject.toml` as ruff does (a small parser, because the
+  test job starts at Python 3.9 and has no `tomllib`) and pins every `[tool.ruff*]` table, key and
+  value, with `extend-include` computed from the tree's python scripts that have no `.py`
+  suffix. It also refuses a second linter config file at any depth (`.ruff.toml`, `ruff.toml`,
+  another `pyproject.toml`, `.shellcheckrc`, `shellcheckrc`), and a `.gitignore` pattern that
+  matches a tracked file, which ruff honours (`git check-ignore --no-index`, since plain
+  `check-ignore` never reports a tracked path). `.ignore` counts as well: ruff's ignore-file
+  support reads it, a tracked root `.ignore` naming `tests/` left `ruff check .` at rc 0 with a
+  planted F401 (27 files read became 12) while this module stayed green, and
+  `git check-ignore --no-index` never reports it either, so it is refused by name
+  ([#188](https://github.com/Anxiety471/wake/issues/188)). Measured with ruff 0.17.5 and
+  shellcheck 0.11.0: 22 mutations each fail the module. A deliberate change edits the pin in the
+  same commit ([#185](https://github.com/Anxiety471/wake/issues/185)).
+
+- **The `lint` pin reads the interpreter too, and every test file runs on the module path.**
+  Three holes left by #178's pin: `python-version` inside `lint`'s `actions/setup-python` step
+  was not read, so `"3.13"` → `"3.9"` kept both lint pins green while a different interpreter
+  ran ruff and shellcheck; the step-key comment cited a Kanban board id in a public file; and
+  `python3 -m unittest tests.test_ops_scripts` died on `ModuleNotFoundError: No module named
+  'test_scrub_check'` after the step parser was imported from a sibling test module. The `with:`
+  section is asserted by value (as `secret-scan` asserts checkout's `fetch-depth: 0`), the
+  comment cites the issue instead of a board id, and the three test modules that import a
+  sibling fall back to the dotted path, so both invocations run the suite
+  ([#182](https://github.com/Anxiety471/wake/issues/182)).
+
+- **The `lint` job cannot be disarmed through a key any more.** #174 pinned `runs-on`'s value and
+  left the job around it open: at `06c2c75` the full suite stayed green with `runs-on:
+  ubuntu-24.04` untouched under a job `container:`, `if: false`, `continue-on-error: true`, a job
+  `defaults` that swaps the run shell, a step `if: false` and a step `continue-on-error: true` - a
+  skipped job reports green, a neutral one does too, and a `container` runs every step in another
+  image. `lint` is one of the eight required checks on main, so
+  `tests/test_ops_scripts.py::test_ci_lint_job_keys_cannot_disarm_it` pins its job keys (`runs-on`,
+  `steps`), refuses a step-level `if` or `continue-on-error`, pins every step's name and `run`
+  payload by value, and allowlists each step's own keys - the pin `backgrounded` and `secret-scan`
+  already carry ([#178](https://github.com/Anxiety471/wake/issues/178)). The step keys are their
+  own hole: `working-directory: /tmp` on `ruff check` runs it in an empty directory, which exits 0
+  with a warning, and a step `shell:` or an added `env:` decides what the command reads without
+  touching a pinned value, so the allowlist is what makes the sentence above true
+  ([#181](https://github.com/Anxiety471/wake/issues/181)).
+
+- **The `lint` job's runner is pinned by value, not just present in a key list.** #172 pinned the
+  `secret-scan` image and left `lint` on `ubuntu-latest`: at `24ca37d` nothing read that job's
+  `runs-on` - `grep -rn lint tests/` was 0 hits, and the key list in `tests/test_ops_scripts.py` is
+  `backgrounded`'s - and `lint`'s verdict comes from the runner's own `shellcheck` and `python`, so
+  the machine is part of the check. Measured on a
+  fresh copy of `test_scrub_check` + `test_ops_scripts` at `24ca37d`: `runs-on: self-hosted` on
+  `lint` kept all 101 tests green. `runs-on` is `ubuntu-24.04` now, the image every other job pins,
+  and `test_ci_lint_job_runs_on_a_pinned_image` reads the value and refuses anything else, so a
+  floating tag or a self-hosted machine fails CI instead of quietly changing what lint reads
+  ([#174](https://github.com/Anxiety471/wake/issues/174)).
+
+- **The secret scan's runner and the workflow's triggers are pinned, not just named.** #169 pinned
+  the `secret-scan` job's keys and left two values open, both measured by mutation at `97b9436`:
+  `runs-on: self-hosted` kept the whole suite green with the scan running on a machine whose `git`,
+  `grep` or global `git config` is not the image's, and replacing the workflow's
+  `on: push / pull_request` with `on: workflow_dispatch:` kept it green with no run at all - not a
+  green check but an absent one, so the only history scan in CI was off. `runs-on` is
+  `ubuntu-24.04` now, the same image the test jobs pin for a stated reason, and
+  `tests/test_scrub_check.py` asserts the value; `tests/test_ops_scripts.py` pins the two triggers
+  by name and refuses an inline `on:`, a `branches:` filter or a `types:` list. A rename of the scan
+  step is pinned too, so a reviewer sees it in the diff
+  ([#172](https://github.com/Anxiety471/wake/issues/172)).
+
+- **A store directory that lists but cannot be entered is reported, not answered as an empty
+  inbox.** The #168 confirmation used the listing's exit status, and listing needs only `r` on the
+  directory: a `threads/` holding thread files at mode 444 or 644 printed every name to `ls` while
+  the store read's glob expanded to nothing, so the answer stayed `no threads opened by <source>`,
+  exit 0. The listing is now also compared with what came back: a `.jsonl` name the read did not
+  return is a store that could not be entered, reported as `cannot read the thread store`, exit 1.
+  Same single call, same `ls <store> 2>/dev/null` shape, so no gate change; an empty listing stays
+  a quiet inbox ([#177](https://github.com/Anxiety471/wake/issues/177)).
+
+- **A store directory that cannot be read is reported, not answered as an empty inbox.** `--inbox`
+  answered `no threads opened by <source>` with exit 0 when `threads/` was missing, unreadable, or
+  a regular file, so a mistyped `WAKE_HOSTOPS`, a wrong state dir, or a permissions problem read as
+  a quiet morning. Every store command silences stderr, because that is the shape the host gate
+  matches, so a store with no files and a store the shell could not enter printed the same thing.
+  When the answer is empty the client now confirms it with `ls <store> 2>/dev/null`, whose exit
+  status is the difference, and reports `cannot read the thread store`, exit 1, otherwise. The
+  confirmation costs one call and only when the answer is empty, and `ls <store> 2>/dev/null` is
+  the gate's own `thread list` route, so this needs no gate change
+  ([#168](https://github.com/Anxiety471/wake/issues/168)).
+
+- **CI's secret scan cannot be quietly switched off any more.** #164 pinned the flag `ci.yml`
+  passes and left the job around it open: an `if:`, a `continue-on-error:` or a job `defaults` on
+  `secret-scan` skips the only history scan in CI, or reports a failed one as neutral, while every
+  test stayed green - the class #162 pinned for `backgrounded`. `tests/test_scrub_check.py` now
+  pins the job's keys, its two steps, the scan step's `name`/`run` pair and the run body, and
+  refuses `if` and `continue-on-error` at job and step level, including the dash-line and YAML
+  anchor forms. It pins the checkout's `with: fetch-depth: 0` too, now load-bearing for
+  `--history-head`: a depth-1 clone holds one commit, so the history scan sees nothing and stays
+  green (a test clones the fixture at depth 1 and shows the same hit scan clean).
+  `scripts/scrub-check.sh`'s own header comment said the private list covers history only "with
+  `--history`", which was false for `--history-head`
+  ([#164](https://github.com/Anxiety471/wake/issues/164), [#169](https://github.com/Anxiety471/wake/issues/169)).
+
+- **A branch nobody merged can no longer turn main's secret scan red.** CI checks out with full
+  history, which also fetches every remote branch, and `scripts/scrub-check.sh --history` reads
+  every ref, so text that only an open pull request carried failed the run on main with no commit
+  on main to fix (main was red at the merge of #159 for prose that lived only on #161's branch).
+  The new `--history-head` reads only the commits the checked-out commit reaches, and CI uses it:
+  a pull request's own run still scans its whole branch, and main's run scans main. `--history`
+  stays as the every-branch scan to run before publishing
+  ([#163](https://github.com/Anxiety471/wake/issues/163)).
+
+- **`wake --inbox` reads the whole store in one host call, not one per thread.** A guest pays
+  420-519 ms for every bridge call and `threads_mine()` made one `cat` per thread, so a
+  128-thread store took 51 s and every thread anyone ever opened made the next run slower: under
+  a 30 s timeout the command was a hang with nothing on stdout. One command now prints a marker
+  line and cats each file; a record is one JSON object per line, so a line that starts with the
+  marker is never a record, and each `cat` sees whatever is there, so an append during the read
+  tears nothing. `thread_read()` still serves `--thread` and `--reply`, an empty store is still
+  `no threads opened by <source>` in one call, an unreadable store still exits 1 naming it, and
+  a host whose gate predates the new shape refuses the one call and gets the old per-thread
+  read, so one client works against either gate. A single *unreadable file* is named by a
+  second marker (`@@wake-fail`) instead of disappearing: the loop prints it after a `cat` it
+  could not do, the CLI turns it into the same exit 1, and the per-thread fallback reports it,
+  because a short inbox must never hide the reply someone is waiting on. The 1.1 s number is
+  the ungated path: a gated host keeps the old speed until its gate is taught the store-wide
+  read, and the gate is a host change ([#165](https://github.com/Anxiety471/wake/issues/165)).
+
+- **The secret scan masks a GitHub noreply address per match, never the whole line.** The allowlist
+  entry added in [#156](https://github.com/Anxiety471/wake/pull/156) skipped every line holding the
+  address, so a key on that line went unseen, and a live-looking address on a longer domain that
+  merely starts with the noreply domain was skipped with it. The address is now masked in the email
+  stage like a reserved test name, anchored at the end of the domain, and the allowlist entry is gone.
+- **Every other allowlisted fake blanks only its own string, so a secret beside it is still
+  caught.** `report()` dropped the whole hit line with `grep -vF -f`,
+  so one known fake - `@Anxiety471`, the fake desk key, the fake bearer - hid every other secret
+  sharing that line: an `AKIA` key or a routable address planted beside the owner's handle came out
+  `scrub-check: clean`, in tracked files and in history. Each fixed string is now blanked out of the
+  line (`mask_allow()`) and every stage rescans what is left, private patterns included. The
+  `0.0.0.0` of the bind-all assertion joins the allowlist because that line carries two of them,
+  and it is blanked only as a whole address: a routable address that merely contains it is still
+  reported ([#160](https://github.com/Anxiety471/wake/issues/160)).
+- **A failed read of `api.env` names its exit status, never the file's text.** The command that
+  names the file's state printed the file, and it went through `_run`'s generic failure message,
+  which repeats the last 800 characters of output: a transport that died after `cat` had emitted
+  bytes - a dropped `ssh` connection, a failing `printf` in the `then` branch - put the tail of
+  `api.env`, `DATABASE_URL`'s password and `REGISTRATION_SECRET` included, into the deploy log.
+  That is the one promise the file header makes ("never prints a secret"). The read now runs
+  through `_capture()`, which hands back the exit status, stdout and stderr with no echo, and a
+  nonzero status refuses before the answer is parsed (`the command that names ... exited N;
+  refusing to rewrite the file`). It is refused rather than read with `check=False`: a transport
+  cut off after the marker still ends in `__wake_env:read__`, so reusing that stdout would write
+  half a file back - the state `#146`'s F3 refusal exists to prevent. Every other step keeps the
+  echo, because a failed `systemctl` has to say why it failed
+  ([#151](https://github.com/Anxiety471/wake/issues/151)).
+- **The CI job that runs the suite backgrounded refuses the one-line disarm keys, and
+  `wake-keys` reads every field the resolver answers.** Four leftovers from the #149/#150 reviews.
+  Adding
+  `continue-on-error: true` to the `backgrounded` job made GitHub report a failed suite as neutral
+  and left `tests.test_ops_scripts` green - the blindness `#142` was filed about, one YAML line
+  away - so the test now pins the job's top-level keys to exactly `name`, `runs-on` and `steps`,
+  which also refuses `if:`, and refuses `if` or `continue-on-error` at a step's own indent, on
+  its dash line (`- if: false` above `name:`) or behind a YAML anchor (`- &a if: false`), any of
+  which skips or neutralises the run step without touching the job's keys. Those four shapes are
+  refused. The run step's own keys are pinned to `run` and `env`, so a step-level
+  `shell: '/bin/true {0}'` - which replaces the interpreter and never runs the suite - now fails
+  by name instead of passing; its body is pinned to `tests/run.sh &` and `wait $!`, so an
+  `exit 0` above the suite (which left every key guard green, measured at 88aa476) fails too;
+  and its env block is pinned to `PYTHON: python`, because `PYTHON: /bin/true` execs nothing and
+  exits 0, the same disarm one indent deeper (measured). The pin is scoped to the workflow file
+  that runs the suite: the top level of `.github/workflows/ci.yml` is pinned to `name`, `on`,
+  `permissions` and `jobs`, in any order, because a `defaults: {run: {shell: '/bin/true {0}'}}`
+  there swaps the shell for every run step in that file that does not set its own `shell:`,
+  without touching the job (measured); a second workflow file is not covered by it. A YAML merge
+  key at the file, the job or the run step fails the same way, as `<<`
+  (measured): the key lists are allowlists. `wake-keys` split the
+  resolver's answer on a tab, which is IFS
+  *whitespace*: an emptied `WAKE_KEY_DIR=` in a site file collapsed and shifted every later value
+  one place left, so the helper took the host store as the key dir and the registry as the store,
+  then said "no registry" while the file named a readable one. It reads one value per line now,
+  and an empty `WAKE_REGISTRY` is refused instead of being silently replaced by `$CFG/bots.tsv` -
+  a different file than the one `bin/wake` would read. `WAKE_HOSTOPS` also comes from the resolver
+  now: it was environment-only while `wake_config.load()` reads it from the site and user files, so
+  a machine whose bridge is named in its config printed `none (no key in the host store)` for every
+  bot and never called the host. The unjoinable-marker sentence for a path that vanished mid-check
+  promised the next poll would name what is there; with the path free it creates the marker and
+  prints the outage line instead, and the sentence says so now
+  ([#152](https://github.com/Anxiety471/wake/issues/152)).
+- **CI runs the suite as a background job, and the `wake-wait` interrupt test stops racing its
+  baseline.** Deleting `tests/test_ops_scripts.py`'s `preexec_fn` left the suite green, because CI
+  ran it in the foreground, where the test's result does not depend on the shell's `SIGINT`
+  disposition, while the same test failed for anyone who ran the suite backgrounded. A CI job now
+  runs it in exactly that shape (`tests/run.sh & wait $!`), which fails without the `SIG_DFL` reset.
+  The test also waited for one recorded stub call, but the stub records before `wake-wait` writes
+  its baseline, so an interrupt could land while the first poll was in flight and the mutant then
+  failed by a 20 s `TimeoutExpired` instead of by the assertion, two runs in five; it waits for two
+  calls now, which makes the comment true and the failure the assertion's. One redundant assertion
+  is gone, and `tearDown` removes the per-run temp directory - 14,079 had accumulated in one
+  container ([#142](https://github.com/Anxiety471/wake/issues/142)).
+- **`wake-keys` reads every location from the resolver, and only when it runs.** Asking it for the
+  store alone left `WAKE_CONFIG_DIR`, `WAKE_KEY_DIR` and `WAKE_REGISTRY` environment-only, so a
+  site file that names the registry and the key dir - the shape a deploy writes - made the helper
+  say "no registry" while the CLI beside it read all three. One call now returns all four, in the
+  order `wake_config.load()` uses, and `--help` makes no call at all: it used to start an
+  interpreter to print its usage text. The bare-copy fallback to `/var/lib/wake` stays and is
+  pinned. The unjoinable-marker line also stops asking the reader to do what sticky `/tmp` forbids:
+  it names the owner and says only that account or root can remove it
+  ([#135](https://github.com/Anxiety471/wake/issues/135)).
+
+- **The `#144` review's three Lows are closed, and one of them was a secret printed by a refusal.**
+  `parse_env_answer()` echoed up to 120 characters of the line it did not understand, and the last
+  line of an `api.env` is normally a `KEY=value`: a `DATABASE_URL=` line printed the database
+  password and a `REGISTRATION_SECRET=` line printed the registration secret in the exit message.
+  The refusal names the line's length now, never its text. An answer that names no state at all -
+  what a transport that exits 0 with no stdout hands back - read as an absent file and rewrote
+  `api.env` from the managed keys alone, dropping every other key with exit 0; it is a refusal now.
+  The once-per-uid outage marker was trusted whenever it was a regular file, so `touch` at
+  `/tmp/.wake-inbox-io-warned-<uid>` (sticky `/tmp`, any account) silenced the line for good: it
+  must be a regular file this account owns, and a path it does not own is named once per
+  obstruction, cleared with the marker. The missing-`scp` message no longer claims the staged file
+  was removed while the cleanup ran unchecked: the cleanup is checked, and a host that refused it
+  says the file may still be there ([#146](https://github.com/Anxiety471/wake/issues/146)).
+
+- **A later outage of the store is reported again, and a `root:root` store is told to `chgrp`.**
+  `wake-inbox-io` wrote its once-per-uid line marker and never removed it, so the first outage in
+  the life of an account was the only one ever reported: every later one, and any other store,
+  exited 1 with an empty stderr. The marker is now cleared on every route that reaches the store,
+  so break, recover and break again reports twice. A store owned by group `root` - the ownership
+  mistake these routes exist to catch - no longer suggests joining group `root`, which nobody is
+  added to; it says to `chgrp` the store to a group the account is in
+  ([#135](https://github.com/Anxiety471/wake/issues/135)).
+
+- **`wake-keys` reads the site file.** It is a shell helper and resolved `WAKE_STATE_DIR` from the
+  environment only, so on a host whose store is set in `/etc/wake/config.env` it looked in
+  `/var/lib/wake` and printed `none` with exit 0 for every bot: a silent "no key". It now asks the
+  same resolver the CLI ships (`wake_config.load()`), which reads the environment, the user file and
+  the site file in that order; `WAKE_HOST_KEY_DIR` still wins, and the built-in default stands when
+  the resolver is not beside the script
+  ([#135](https://github.com/Anxiety471/wake/issues/135)).
+
+- **`wake-host-deploy` no longer turns a missing local `scp` into a traceback and a stranded file,
+  and cannot silently empty `api.env`.** A machine without `scp` raised `FileNotFoundError` (an
+  `OSError`, not the `SystemExit` the cleanup caught), leaving the staged bundle in the host's
+  `/tmp`; the cleanup now covers both. A host without `node` printed `FAILED: command -v node`
+  instead of the message that names `WAKE_NODE`, because the probe exited on a failed command. And
+  the `api.env` read answered the same for a missing file and for a refused read, so a rewrite
+  merged from an empty string dropped every key the file carried: the three cases are now named
+  apart, and an unreadable file stops the step
+  ([#134](https://github.com/Anxiety471/wake/issues/134),
+  [#131](https://github.com/Anxiety471/wake/issues/131)).
+
+- **A review of the store-path batch found four holes, and they are closed here.** `env_file_text()`
+  read the state marker from the last line, and `cat` of an `api.env` whose last line has no
+  newline put the marker on the end of that line (`5__wake_env:read__`): no state matched, the read
+  came back empty, and the rewrite dropped every key - the failure #131 is about. The shell now
+  prints a newline before the marker, and an answer that names none of the three states refuses the
+  rewrite instead of reading as an empty file. The bridge builds its child environment from
+  scratch, so `tests/run.sh`'s `WAKE_SYSTEM_CONFIG=` never reached it and a host site file carrying
+  `WAKE_MCP_TOKEN` failed three bridge tests; that environment now names the empty site path. A
+  directory planted at `/tmp/.wake-inbox-io-warned-<uid>` (sticky `/tmp`, any account) silenced the
+  once-per-outage line for good, because the marker is created `O_EXCL` and
+  `clear_unreachable_marker` cannot unlink a directory: a path that is not this account's regular
+  file now prints the line, names what holds it and says who can remove it. And a missing local `scp` is one line instead
+  of a traceback, which is what the entry above already claimed
+  ([#135](https://github.com/Anxiety471/wake/issues/135)).
+
+- **The `wake-wait` interrupt test no longer measures how the suite was launched.** It slept a
+  blind 1.5 s and then sent `SIGINT`, so it silently required the first poll to return inside that
+  window - and it failed every time the runner was a background job, because POSIX starts those
+  with `SIGINT` ignored, Python keeps an inherited `SIG_IGN`, and bash cannot trap a signal that
+  was ignored on entry: the wait polled until the test's own 20 s window closed and reported a
+  `TimeoutExpired` that said nothing about the trap. Measured here: the test passes 50 times out of
+  50 (25 quiet, 25 under four CPU hogs), and passes against a stub whose first poll takes 2 s - a
+  slow poll only defers the trap, which is correct - while the same suite started with `nohup`
+  fails. The test now gives the child `SIG_DFL` before exec, waits for the stub's first recorded
+  call instead of guessing, and asserts that the wait really polled
+  ([#121](https://github.com/Anxiety471/wake/issues/121)).
+- **`deploy/README.md` says when to write `/etc/wake/config.env`, not only what goes in it.** The
+  section named the file and the harness that reads it but not the order, and the wrong order is
+  silent rather than loud: with no site file, `wake --inbox` exits 0 printing
+  `no threads opened by human:<account>`, `wake-inbox-io read` prints nothing, and the next append
+  runs `mkdir -p` and creates the default `/var/lib/wake` beside the real store. The runbook now
+  writes the file before the first deploy, shows the two commands that print the resolved
+  store (from the checkout before the deploy, from the installed prefix after it),
+  states the precedence highest-first, and says to keep the file root-owned 644 with no secrets;
+  `tests/test_deploy_docs.py` runs that command against a site file and fails if the order or the
+  command drifts ([#135](https://github.com/Anxiety471/wake/issues/135)).
+- **A failed `scp` no longer leaves its half-written bundle in the host's `/tmp`.** `put()` sent the
+  file, checked `scp`'s status and exited *before* the `try` that collects a refused install, so a
+  dropped connection left a truncated `index.mjs` staged with nothing to remove it - the same leak
+  as #117, one branch earlier. The transfer and the install now share one cleanup: any `SystemExit`
+  after the host has named a staging file removes it, and a test drives an `scp` that writes half a
+  file and says `lost connection`
+  ([#129](https://github.com/Anxiety471/wake/issues/129)).
+- **The four `host_out()` reads that had no test now have one each.** Three of the seven call sites
+  were pinned; reverting `command -v node` (`:605`), `cat index.commit` (`:597`) or either
+  `psql -tAc` probe (`:266`, `:271`) to `host()` left the module green, and no install test drove
+  the node fallback at all because they all set `WAKE_NODE` - the branch that once produced
+  `install: cannot stat`. Each now has a test that a warning on stderr changes nothing: the node
+  path stays a path, the commit prints alone, and the probes still answer `db: already present` and
+  `owner: wake` instead of running `createdb` against an existing database
+  ([#129](https://github.com/Anxiety471/wake/issues/129)).
+- **The scp tests stop leaking real `/tmp/.wake-deploy.*` files.** The fake host answered `mktemp`
+  and swallowed `install … && rm -f`, so every install the class drove left a staged file behind
+  (three per module run) - invisible to a green CI. The stub now runs the cleanup the real command
+  carries, and a test requires the file `scp` wrote to be gone after the run
+  ([#129](https://github.com/Anxiety471/wake/issues/129)).
+- **`--help` states that `WAKE_HOSTOPS` wins when both transports are set.** `transport_kind()` made
+  that the rule and `deploy/README.md` says so, but the text an operator reads at 2 a.m. still
+  offered "one is required" and left the tie unexplained; a test pins the sentence
+  ([#129](https://github.com/Anxiety471/wake/issues/129)).
+- **`wake-inbox-io` reaches the store from a session that started before its group existed.**
+  Linux fixes a process's supplementary groups at exec time, so a shell opened before the `wake`
+  group was created never sees it and every child inherits the same list: the store (`root:wake`
+  mode 2770) stays unreachable for the life of that session, though a new login would work. The
+  bridge re-enters through `sg <group>` when `/etc/group` lists this account for the store's group,
+  which is the fallback `bin/wake` already had for an unreadable key file. When no route reaches
+  the store it now prints one line and exits 1 before running a command that can only fail, and
+  says it once per uid instead of once per poll - the session extension polls every 3 s and its
+  stderr reaches the terminal. A write needs the inbox writable and a read only readable, so a
+  read-only store still answers `read`, which is what it did before the route decision existed
+  ([#125](https://github.com/Anxiety471/wake/issues/125)).
+- **`install` stops chmodding a migrations glob it did not fill.** A build carrying no migrations
+  printed `migrations: 0 (this build carries none)` and then ran
+  `chown -R … && chmod 644 …/migrations/*.sql` anyway. On a first install that directory is empty,
+  the shell leaves the pattern literal, `chmod` exits 1 on a path that does not exist, and the step
+  reported `FAILED` after `index.mjs` and `index.commit` were already in place - a partial deploy
+  that says nothing changed, and re-running failed the same way. The `chown` is its own command now
+  (the directory always exists, because the same step creates it) and the `chmod` names the files
+  the build actually shipped instead of globbing, so a directory holding something else cannot be
+  reached by it. Two tests drive the real helper against a recording host: one installs a build with
+  no migrations and fails if any `*.sql` reaches the host at all, the other requires each shipped
+  migration to be chmodded by name; both fail against the old line
+  ([#106](https://github.com/Anxiety471/wake/issues/106)).
+- **`install` stages and cleans up as root, so the documented non-root operator works.** `put()`
+  wrote the staging file with `cat >` as the operator into root-owned `/opt`, and the line after the
+  swap ran `rm -f` unprivileged: a `rakops` deploy holding `sudo -n` failed at the first staging
+  write, and after a hand-made staging file it exited `FAILED` with the new `index.mjs` already in
+  place and the staging file left behind, which reads as "nothing changed" to anything that trusts
+  the exit code. `put()` now creates the file through `install(1)` and fills it through `priv()`
+  (the ssh transport lands the bytes in the operator's own `/tmp` first, because scp cannot write
+  through sudo), both cleanups are privileged, and `WAKE_SUDO=""` still yields a command with no
+  prefix for the root case. Tests assert the exact host commands for a non-root and a root operator,
+  and that a dry run writes nothing
+  ([#109](https://github.com/Anxiety471/wake/issues/109)).
+- **The ssh transport stages under a name the host creates, and a host notice cannot become part
+  of that name.** `put()` built the staging path from the pid and the basename, so any local account
+  on the host could pre-create `/tmp/wake-put-<pid>-<file>` and have the operator's `scp` write
+  through it; and `host()` returns stdout and stderr together, so a `Warning: Permanently added …`
+  line was spliced into the name `scp` was handed, `install` then failed with
+  `No such file or directory` and both staged files were left behind. The path now comes from
+  `mktemp /tmp/.wake-deploy.XXXXXX` on the host and only its first line is used. The scp branch had
+  no test at all - every deploy test drives the `WAKE_HOSTOPS` branch - so two now drive it against
+  a fake `ssh` and `scp`: one requires two consecutive installs to stage under different names that
+  already existed `0600`, the other requires a notice on stderr to leave the staged path alone. Both
+  fail against the old line
+  ([#117](https://github.com/Anxiety471/wake/issues/117)).
+
+- **The reply token never reaches the request log.** A woken bot's whole credential is the
+  `X-Wake-Reply-Token` header on `POST /threads/:id/reply`, the one request the API logs without a
+  bearer, and the `incoming request` line wrote it in plaintext: `headersForLog` and `REDACT_PATHS`
+  redacted `authorization`, `x-registration-secret` and `x-dashboard-secret` only. A refused reply
+  keeps the token unspent and valid for the thread's TTL, so anyone who could read the log could
+  answer that thread. The header is redacted in both places now, including a header copied straight
+  into a log record, and the test that asserts it needs no database.
+
+- **The reply-token hook matches the reply route by path, anchored.** `request.url` carries the
+  query string, so the unanchored pattern also matched `POST /messages?q=/threads/x/reply`: an
+  unauthenticated request with any `X-Wake-Reply-Token` header passed the `onRequest` hook and
+  reached a handler with no agent, which answered `500` instead of `401`. The pattern is anchored
+  and tested against the path alone, with a test for the bypass string.
+
+- **`bin/wake --reply` sends one credential, not two.** With both `WAKE_AGENT_TOKEN` and
+  `WAKE_REPLY_TOKEN` set, it sent the bearer and the thread token together, and the route reads the
+  bearer first, so the thread token was never spent - against the docs, which say the reply token is
+  sent when there is no agent token. The bearer now wins and the reply token is not sent at all.
+
+- **A refused inbox says so, instead of printing a path to nothing.** `wake-inbox-io` discarded the
+  exit status of every host command it ran, so a gate refusal was indistinguishable from success:
+  `register` printed an inbox path for a file nothing had created and exited 0, and the session
+  exported `WAKE_INBOX` pointing at nothing. `register` and `beat` now return the host command's
+  status and print its stderr, and a failed `register` prints no path. `read` is unchanged: an
+  unreadable inbox still reads as empty, because that is what a quiet inbox looks like.
+
+- **The doorbell no longer sends an API thread's recipient to `wake --reply`, which cannot answer it.**
+  The API copied the CLI's payload wording, so an MCP `wake_ask` arrived as
+  `[thread <uuid>] reply: wake --reply <uuid> "YOUR ANSWER"` with `ref: thread:<uuid>`, and
+  `bin/wake` refused with "no thread ...: it was never opened": the id is in Postgres, and the CLI
+  reads the shared-folder store. The hint now names the route that answers it
+  (`POST /threads/<id>/reply` with an agent token, the same route as the MCP tool `wake_reply`),
+  `ref` is `api-thread:<id>` so a routine that routes on the CLI's `thread:` prefix does not fire
+  the CLI, and `wake --reply <uuid>` names the store and the route instead of claiming the thread
+  was never opened. CLI threads are unchanged: their hint, prefix and refusal are what they were.
+  **The CLI can answer one now**: with `WAKE_AGENT_TOKEN` (this bot's own token from `POST
+  /agents`) and `WAKE_API` (the API root) set, `wake --reply <uuid>` posts to
+  `POST /threads/<id>/reply` as this bot, prints the new `seq` and surfaces the API's refusal
+  verbatim; with neither set it names the missing setting instead of claiming the thread never
+  existed. The shared `mcp` token is not a substitute: it is the asker of every thread it opened,
+  and the route answers `409 the asker cannot answer its own ask` (`threads.ts`). Deploying a
+  per-bot token to the fleet is [#93](https://github.com/Anxiety471/wake/issues/93); the false
+  instruction fixed here is [#96](https://github.com/Anxiety471/wake/issues/96).
+- **`wake-host-deploy` can no longer ship a tree it cannot name.** `build` ran `bun build`
+  inside `WAKE_REPO` and read nothing about the checkout, so a stale branch, a half-rebased
+  worktree or a bot's verification clone all shipped as `main`: on 2026-11-16 00:44 PHT the
+  shared clone stood on an unmerged pull request's tree and `install` would have put it on
+  the host with no record of it. `build` now refuses uncommitted changes (naming the files)
+  and a `HEAD` that is not `origin/main`'s commit (naming both ids), prints the commit it
+  built and records it beside the artifact, so `install` says which one it shipped.
+  `WAKE_ALLOW_ANY_REF` is the deliberate hotfix and it is an allowlist: `1`, `true`, `yes`
+  or `on` builds the checked-out commit and says so on stderr, while the default word the
+  documentation uses, `off`, means off ([#75](https://github.com/Anxiety471/wake/issues/75)).
+
+  Review found the promise was not true yet, in four places, and each one is a test now:
+  `install` printed the build's commit and then tarred `apps/api/src/migrations` from the
+  live checkout, so an uncommitted `.sql` added after the build ran against the live
+  database at the next boot - the build carries its own copy of the migrations and `install`
+  reads only that; `git status --porcelain` honoured `status.showUntrackedFiles=no`, so
+  untracked work was invisible to the clean check - it reads `--untracked-files=all`; the
+  tree was read before the builder and never again, so a builder that committed mid-run
+  left an artifact stamped with a commit it did not belong to - the tree is re-read after
+  the build and a moved checkout is not recorded; and `status` printed the last build's
+  commit from the operator's state directory, which build B after installing A answered
+  "B" while the host ran A - `install` writes the commit beside the installed file and
+  `status` prints that.
+
+- **A reserved test address is not a secret, and one branch's fixture failed every branch's scan.**
+  `scripts/scrub-check.sh` flagged `user.email=simulation@example.invalid` in
+  `tests/test_publish_checklist.py`: an address on an RFC 2606 reserved name, which can never resolve
+  or receive mail. The email stage ignores an address whose domain ends in a reserved test name
+  (`example.com`, `example.net`, `example.org` and their subdomains, `*.invalid`, `*.test`, `*.example`,
+  `*.localhost`), one occurrence at a time: a live address sharing the line still fails, a reserved
+  name that only prefixes a live domain still fails, and `.local` or `.internal` names stay secrets.
+  The scan reads `git log -p --all` on a `fetch-depth: 0` checkout, so while that fixture lived on
+  any branch every pull request's secret-scan failed, not just the branch that added it
+  ([#84](https://github.com/Anxiety471/wake/issues/84)).
+- **The publish-checklist guard could not be green on a release commit.** It required every
+  claimed tag to exist in the clone, so the one commit that prepares a release - `VERSION`
+  bumped, the new tag named, the tag itself cut after the merge - failed by construction:
+  `v0.3.0 is named but is not a tag in this clone`. A claim for exactly `v<VERSION>` may now name
+  a tag this clone does not have yet, and its id is checked as soon as the tag exists, which is
+  when it is corrected to the merge commit. Every other claim keeps its teeth: an older release
+  line whose tag is missing, or on another commit, still fails, so the stale `2375c80` line that
+  started this guard is still rejected. `ReleaseSimulationTest` builds a real repository, tags
+  `v0.2.0`, prepares `v0.3.0` and cuts the tag, so the release path is proved against git instead
+  of a stub ([#73](https://github.com/Anxiety471/wake/issues/73)).
+
+- **A NUL in `WAKE_REGISTRY` still emptied `tools/list`.** `fleet()` caught only
+  `OSError`, but `open()` raises `ValueError` for a path with an embedded NUL, and a
+  `config.env` can carry that byte even though an environment variable cannot: one NUL
+  produced the same `-32603` and zero tools as the UTF-8 bug below. It catches both
+  now, and `reach` quotes the alias with `shlex.quote`, so an operator-written alias
+  cannot turn the suggested command into a second one
+  ([#79](https://github.com/Anxiety471/wake/issues/79)).
+
+- **One non-UTF-8 byte in `bots.tsv` emptied `tools/list`.** `fleet()` opened the registry with
+  the locale codec and caught only `OSError`, so a single undecodable byte raised
+  `UnicodeDecodeError` out of the tool list: the client got `-32603` and zero tools, with no
+  session left to report the reason on. The registry and `config.env` are read as UTF-8 with
+  replacement now, so a damaged byte costs one character instead of the session. `wake_fleet`
+  also takes the row shape `bin/wake` accepts (four or five fields), so it never names an alias
+  the CLI calls unknown; it is never answered when it arrives as a notification; and a
+  `WAKE_CONFIG` that exists but cannot be read says so instead of reporting a missing token line.
+
+- **`WAKE_CONFIG_DIR` was the same silent downgrade one variable over (issue #76).** The
+  guard added for `WAKE_CONFIG` read that variable alone, so naming a directory whose
+  `config.env` was missing, unreadable or tokenless still exited 0 with the legacy two-tool
+  helper and an empty stderr. Naming either variable is a request for the bridge now, and the
+  message names the one that was set and the path it resolved to.
+
+- **The API e2e failed on a machine that has a registry.** Its stdio step asserted
+  `tools/list | length == 10`, but the bridge appends `wake_fleet` whenever `WAKE_REGISTRY`
+  is readable, which is the operator's own box and never a bare CI runner: the step stopped
+  with `rc=1` and no `PASS stdio bridge` line for a correct bridge. It now asserts the ten
+  server tools by name and allows `wake_fleet` as the only extra, so ten and eleven both pass
+  and a missing or unknown tool still fails.
+
+- **A `WAKE_CONFIG` that cannot supply a token exited 0 with two tools (issue #76).** The bridge
+  picked its mode from the token alone, and `wake_config.load()` treats an unreadable file as no
+  settings, so a path that was moved or wiped produced a successful session with the legacy
+  `wake_bot` / `wake_list` pair and nothing on stderr. A named `WAKE_CONFIG` — or a
+  `WAKE_CONFIG_DIR` naming the `config.env` inside it — that does not exist, or exists
+  without `WAKE_MCP_TOKEN`, now exits 2 with a message naming the path; the legacy mode
+  is still one unset away, on purpose, when neither variable names a config.
+
+- **`bin/wake-mcp` was refused by Cloudflare (403, error 1010).** The bridge builds its
+  headers explicitly and sent urllib's default agent, `Python-urllib/*`, which the bot rule
+  on the public host blocks before authentication: the same request with `curl` answered
+  `401`, and with `curl -A 'Python-urllib/3.13'` it answered `403`. It sends
+  `wake-mcp/<version>` now, the way the CLI sends `wake-cli/<version>`, so a stdio client
+  that points at the public URL works instead of failing with what looks like an auth
+  error. A test against the fake API fails if the agent goes back to the interpreter's
+  ([#72](https://github.com/Anxiety471/wake/issues/72)). `docs/mcp.md` also records that
+  `GET`/`DELETE /mcp` answer `401` before `405` when the request carries no token.
+- **The threads e2e runs in CI, and the publish checklist cannot name a stale commit.**
+  `scripts/e2e-threads.ts` had never run in CI, so a pull request could change the API's boot
+  rule and still show every check green; the `api (bun)` job now gives it a database of its own
+  and runs it after the build ([#63](https://github.com/Anxiety471/wake/issues/63)).
+  `docs/PUBLISH-CHECKLIST.md` still said `v0.2.0` was at `2375c80`, the commit the tag pointed at
+  before the history rewrite, and nothing read that line; `tests/test_publish_checklist.py`
+  compares it with `git rev-parse refs/tags/v0.2.0`, so a moved tag or a stale id fails, which is
+  why the test job now fetches tags ([#64](https://github.com/Anxiety471/wake/issues/64)).
+- **Small review leftovers from 0.2.0.** The code of conduct says what to do when GitHub does not
+  offer **Report to repository admins** (a first-time commenter may not see it): report abuse
+  instead. `wake-api-e2e` checks its dependencies before it mints the registration secret, so a
+  host without `openssl` is told the tool is missing instead of being told
+  `WAKE_E2E_SECRET is 0 characters` about a variable it never set, and an `openssl` that prints
+  nothing gets its own message. `scripts/e2e-threads.ts` drains both child pipes from spawn and
+  prints the API's last twenty lines when a check fails, so a failed run shows the API's own
+  error instead of only the assertion that noticed
+  ([#65](https://github.com/Anxiety471/wake/issues/65)).
+- **`env` emptied the API's environment file before it wrote the new one.** The step ran
+  `install /dev/null /etc/wake/api.env`, then `tee` into it, so a write that failed or was
+  interrupted left the service with an empty file and the previous one gone. It writes
+  `api.env.new` at 0640 and renames over the live file, so the running service keeps a
+  working file until the new one is complete.
+- **`WAKE_DEPLOY_STATE` could make the tool chmod a directory it did not create.** The build
+  step chmodded whatever the variable named, so `WAKE_DEPLOY_STATE=/tmp` - or any shared
+  directory the operator owns but did not make - came back `0700` and stopped working for
+  everyone else using it. (It runs as an operator and elevates per host command, so on a
+  directory someone else owns the chmod fails instead of succeeding; either way the directory
+  was not its to change.) The state directory is created `0700` when it is absent and refused,
+  never chmodded, when it already exists and is not private.
+- **`install --dry-run` exited 1 on a stale recorded build before printing anything.** A dry
+  run installs nothing, so it now names the stale record, says a real run stops there, and
+  prints the plan.
+- **`wake-host-deploy` could install a bundle it never built.** `install` took the newest
+  `/tmp/wake-build-*` by mtime, so a stale directory - or one planted by another local user - was
+  installed as root. `build` now records its artifact under `WAKE_DEPLOY_STATE` (0700 directory,
+  0600 pointer, and it must be a private directory of yours) and `install` reads only that record.
+  The same step staged migrations in `/tmp/wake-*.sql` and copied them with a glob, so anything
+  matching the glob became an installed migration while a migration the checkout no longer had
+  stayed forever; they now travel as one base64 tar stream with exact names, a name that is not a
+  migration name is refused, and a `.sql` the checkout no longer has is removed. `user` creates the
+  group before `useradd --gid wake` (which failed on a clean host, at the second documented step),
+  `install --dry-run` no longer exits on an empty `command -v node`, and `env` merges instead of
+  overwriting: lines the operator added stay, and `WAKE_MCP_ENABLED` comes from the environment
+  with a default of false, so a deploy does not republish a halted `/mcp`.
+- **The shellcheck step listed its own targets.** `bin/ops/wake-wait` was not shellchecked the day
+  it landed. CI and the README now filter `bin/ops/wake-*` by shebang, so a new bash helper is
+  covered without an edit, and a test proves the filter picks exactly the bash helpers.
+- **`wake-deploy` now renames each file into place.** A wake running from the prefix could exec a
+  half-written script; it copies to `.new` and `os.replace`s it.
+- **`wake-host-deploy env` writes only values the `db` step would accept, and `wake-deploy` leaves
+  `~` to the remote shell.** `WAKE_DB_PASSWORD` is held to the one alphanumeric rule both steps
+  share now, so a password `db` refuses can no longer be written into `api.env`, and every value
+  the `env` step writes is refused a control character: `WAKE_MCP_ENABLED="true\nINJECTED_EVIL=1"`
+  used to add that line to the file because only two named values were checked. Both are refused
+  before any host command runs. Separately, `wake-deploy` expanded `~` in the prefix once for every
+  target, so `ssh:DEST` with the default prefix installed into *this* machine's home path on the
+  remote; a leading `~` on an ssh target is the remote user's `$HOME` now, a local install still
+  expands it here, and a `~user` prefix is refused for an ssh target instead of being quoted into a
+  relative path under `$HOME` that `verify_ssh` then blessed.
+- **A bare `python3 -m unittest` run leaves `bin/` clean now.** `tests/test_wake.py` put
+  `bin/` on `sys.path` and imported `wake_config`, so the interpreter cached it in
+  `bin/__pycache__` even with the helper and gate loaders on `compile()` plus `exec` and
+  every child held to `PYTHONDONTWRITEBYTECODE=1`; `tests/run.sh` sets that variable, which
+  hid it. The module is loaded the same way those loaders load theirs, and a test runs a
+  bare interpreter over the suite and fails if `bin/__pycache__` appears.
+
+- **The reply-route guard compiles the pattern instead of looking for `{36}`.** A substring check
+  passed `[0-9a-f]{36}` (no dashes, so it matches no thread id) and `.{36}` (any 36 characters),
+  and the method and credential checks looked for `return 405` and `return 401` anywhere in the
+  block, so `= POST` and `!= 0` passed as well and the order was never asserted. The guard now
+  compiles §6.5's pattern and requires it to match a real uuid and refuse a 35-character path and a
+  non-hex one, pins the two condition lines, and requires the 405 before the 401 so a
+  non-POST is refused as a method rather than answered with a 401 that invites a retry
+  ([#118](https://github.com/Anxiety471/wake/issues/118)).
+- **The reply-route guard refuses a path that runs on past the id, and checks itself.** Two
+  classes that passed every earlier probe, `[0-9a-fA-F-]{36}.*` and `([0-9a-fA-F-]{36})?`, also
+  accept `/threads/<uuid>x/reply` and `/threads//reply`, so the guard probes both. The width
+  probe and the `not a valid regex` branch had no test of their own: deleting either left the
+  doc suite green, and a runbook whose class does not compile reported no problems at all
+  ([#117](https://github.com/Anxiety471/wake/issues/117)).
+- **A value read from the host is stdout only, and a refused install leaves nothing behind.**
+  `host()` returns stdout and stderr together, which is right for a block a human reads and
+  wrong for a value: a warning from a wrapper around the runner became the answer, so
+  `getent passwd` reported an account that did not exist and the step skipped `useradd`,
+  `command -v node` handed `install` a path with the warning spliced into it, and the existing
+  `api.env` was read with the warning inside it and written back that way. `host_out()` is the
+  value read, and every one of those reads uses it. In the same file, `put()` decided between
+  `scp` and the runner from `WAKE_HOST_SSH` while every command around it preferred
+  `WAKE_HOSTOPS`, so with both set the bytes took a different route than the commands: one
+  `transport_kind()` answers for both. The staged copy is removed even when the install that
+  follows it fails, which the single `&&` chain could not do
+  ([#117](https://github.com/Anxiety471/wake/issues/117)).
+
 ### Security
 
 - **A wake to the sender's own alias is refused, and a label alone no longer answers a human's thread.** In a shared home every run in the container resolved `self` to the same bot, so a wake labelled `bot:potato` reached potato from a shell that was not potato, asking it to rewrite the fleet's key files. `send` now refuses a payload whose label is the recipient's own alias unless `--force`: the run it would start is the run already sending, so this shape is an accident far more often than a request. Separately, `--reply` no longer treats any `human:*` or `skill:*` claim as the owner of a human's thread; the owner's own label and the session that opened the thread are the identities the store has, so a sender of a different kind needs that session or `--force`. Neither closes attribution on its own: the label is still chosen by the client, and only a sender-bound credential can fix that (#455).
