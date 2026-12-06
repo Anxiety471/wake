@@ -7,6 +7,20 @@ The version lives in `bin/wake_config.py` (`VERSION`) and is sent as `User-Agent
 
 ### Added
 
+- **A reply hands the other side a credential, so the answered bot can read and answer back (#909).**
+  `POST /threads/:id/reply` woke the other participant with `replyToken: null` and `ref: ""`, so the
+  side that had just been answered held nothing for a thread it is now part of: it could not read the
+  answer without an agent token, and a `kind: "thread"` conversation stopped after one turn. A reply
+  now mints a fresh token for the participant whose turn it is and ships it in that wake. The holder
+  is recorded (`threads.reply_token_agent`, migration 014, backfilled for live tokens), because
+  "whoever is not the asker" stops being the answer once the asker holds one. Single use is
+  unchanged: the token is spent before the message is stored, a replay still reaches `409 thread
+  already answered`, and a token minted for one side is never accepted for the other. `ref` now names
+  the thread on a reply only when that reply can be answered - never on the answer to an ask, always
+  in a `kind: "thread"` conversation, so a ref-routing routine keeps working and stops firing into a
+  409. A mint that fails is logged and costs the token, never the reply.
+
+
 - **A CLI wake carries a reply token, so a busy recipient still gets a run for it (#741).** Every
   wake `bin/wake` sent was tokenless, and Rakazo parks a tokenless delivery behind a live chat
   run with no run that will ever claim it, so the wake arrives late or not at all. A wake from a

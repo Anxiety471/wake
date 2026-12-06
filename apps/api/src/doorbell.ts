@@ -328,11 +328,12 @@ function detailFor(input: {
   body: string;
   event: DoorbellEvent;
   threadId: string | null;
+  answerable?: boolean;
 }): string {
   if (input.threadId === null) {
     return input.body;
   }
-  if (input.event === 'reply') {
+  if (input.event === 'reply' && !input.answerable) {
     return replyNotice(input.threadId, input.body);
   }
   return `${input.body}${replyHint(input.threadId)}`;
@@ -347,9 +348,11 @@ export function doorbellPayload(input: {
   event: DoorbellEvent;
   threadId: string | null;
   replyToken?: string | null;
+  answerable?: boolean;
   time: Date;
 }): DoorbellPayload {
   const bot = input.fromKind === 'bot';
+  const answerable = input.answerable ?? false;
   return {
     // The CLI sends WAKE_DEPTH, 0 for a normal bot (bin/wake:417, docs/protocol.md).
     // A receiver that exports it and runs through wake-run reaches depth 2, where
@@ -366,7 +369,7 @@ export function doorbellPayload(input: {
     // The prefix is `api-thread:`, not the CLI's `thread:`: the id is in this
     // API's store, where `wake --reply` cannot reach it (issue #96).
     ref:
-      input.threadId === null || input.event === 'reply'
+      input.threadId === null || (input.event === 'reply' && !answerable)
         ? ''
         : `api-thread:${input.threadId}`,
     time: input.time.toISOString(),
@@ -596,6 +599,10 @@ export type NotifyMessage = {
   event: DoorbellEvent;
   threadId: string | null;
   replyToken?: string | null;
+  // A reply to this payload is accepted, so `ref` may name the
+  // thread. A `thread` conversation stays answerable; an
+  // answered ask does not.
+  answerable?: boolean;
 };
 
 type Recipient = {
@@ -761,6 +768,7 @@ export async function notifyMessage(
           event: message.event,
           threadId: message.threadId,
           replyToken: message.replyToken ?? null,
+          answerable: message.answerable ?? false,
           time: now,
         }),
       );

@@ -268,9 +268,9 @@ function replyTokenHeader(
 type TokenThreadRow = ThreadStateRow & {
   reply_token_hash: Buffer | null;
   token_expired: boolean;
-  recipient_id: string | null;
-  recipient_name: string | null;
-  recipient_kind: string | null;
+  token_agent_id: string | null;
+  token_agent_name: string | null;
+  token_agent_kind: string | null;
 };
 
 async function replyTokenThread(
@@ -293,19 +293,21 @@ async function replyTokenThread(
               $2::integer IS NOT NULL
               AND t.updated_at < clock_timestamp() - make_interval(hours => $2)
             ) AS expired,
-            r.id AS recipient_id,
-            r.name AS recipient_name,
-            r.kind AS recipient_kind
+            a.id AS token_agent_id,
+            a.name AS token_agent_name,
+            a.kind AS token_agent_kind
        FROM threads t
-       LEFT JOIN LATERAL (
-         SELECT a.id, a.name, a.kind
-           FROM thread_participants tp
-           JOIN agents a ON a.id = tp.agent_id
-          WHERE tp.thread_id = t.id
-            AND tp.agent_id <> t.created_by
-          ORDER BY tp.joined_at ASC
-          LIMIT 1
-       ) r ON true
+       LEFT JOIN agents a ON a.id = COALESCE(
+         t.reply_token_agent,
+         (
+           SELECT tp.agent_id
+             FROM thread_participants tp
+            WHERE tp.thread_id = t.id
+              AND tp.agent_id <> t.created_by
+            ORDER BY tp.joined_at ASC
+            LIMIT 1
+         )
+       )
       WHERE t.id = $1::uuid`,
     [threadId, ttlHours],
   );
@@ -346,23 +348,32 @@ async function consumeReplyToken(
     if (row.token_expired) {
       return { ok: false, status: 401, error: 'reply token expired' };
     }
-    if (row.recipient_id !== null) {
-      const denial = refused(row, row.recipient_id);
+    // A spent token is replayed, not presented by the wrong side: the live
+    // token now belongs to the participant this thread was last handed to,
+    // and an answered ask says so plainly instead of blaming the asker.
+    if (
+      row.kind === 'ask' &&
+      (row.status === 'answered' || row.last_seq >= 2)
+    ) {
+      return { ok: false, status: 409, error: 'thread already answered' };
+    }
+    if (row.token_agent_id !== null) {
+      const denial = refused(row, row.token_agent_id);
       if (denial !== null) {
         return { ok: false, status: denial.status, error: denial.error };
       }
     }
     return { ok: false, status: 401, error: 'invalid reply token' };
   }
-  if (row.recipient_id === null) {
+  if (row.token_agent_id === null) {
     return { ok: false, status: 404, error: 'not found' };
   }
   return {
     ok: true,
     agent: {
-      id: row.recipient_id,
-      name: row.recipient_name ?? '',
-      kind: row.recipient_kind === 'mcp' ? 'mcp' : 'bot',
+      id: row.token_agent_id,
+      name: row.token_agent_name ?? '',
+      kind: row.token_agent_kind === 'mcp' ? 'mcp' : 'bot',
     },
   };
 }
@@ -401,15 +412,15 @@ async function verifyReplyToken(
   if (matched.rowCount !== 1) {
     return { ok: false, status: 401, error: 'invalid reply token' };
   }
-  if (row.recipient_id === null) {
+  if (row.token_agent_id === null) {
     return { ok: false, status: 404, error: 'not found' };
   }
   return {
     ok: true,
     agent: {
-      id: row.recipient_id,
-      name: row.recipient_name ?? '',
-      kind: row.recipient_kind === 'mcp' ? 'mcp' : 'bot',
+      id: row.token_agent_id,
+      name: row.token_agent_name ?? '',
+      kind: row.token_agent_kind === 'mcp' ? 'mcp' : 'bot',
     },
   };
 }
@@ -453,6 +464,32 @@ async function postMessage(
   return result.rows[0] ?? null;
 }
 
+// A thread keeps one live reply token, held by the participant whose turn it is.
+// Re-minting for the other side after every message is what lets a `thread`
+// conversation continue past one turn, and what lets an asker read the answer to
+// its own ask. The holder has to be recorded: "whoever is not the opener" stops
+// being the answer the moment the opener holds a token (#909).
+async function mintReplyTokenFor(
+  pool: Pick<Pool, 'query'>,
+  threadId: string,
+  agentId: string,
+  ttlHours: number | null,
+): Promise<string> {
+  const token = generateToken();
+  await pool.query(
+    `UPDATE threads
+        SET reply_token_hash = $2,
+            reply_token_expires_at = CASE
+              WHEN $3::integer IS NULL THEN NULL
+              ELSE clock_timestamp() + make_interval(hours => $3)
+            END,
+            reply_token_agent = $4::uuid
+      WHERE id = $1::uuid`,
+    [threadId, hashToken(token), ttlHours, agentId],
+  );
+  return token;
+}
+
 export type NewThread = {
   threadId: string;
   messageId: string;
@@ -479,14 +516,22 @@ export async function createThread(
     await client.query('BEGIN');
     const replyToken = generateToken();
     const created = await client.query<{ id: string }>(
-      `INSERT INTO threads (kind, created_by, reply_token_hash, reply_token_expires_at)
+      `INSERT INTO threads (kind, created_by, reply_token_hash, reply_token_expires_at,
+                           reply_token_agent)
        VALUES ($1, $2, $3,
                CASE
-                 WHEN $4::integer IS NULL THEN NULL
-                 ELSE clock_timestamp() + make_interval(hours => $4)
-               END)
+                 WHEN $5::integer IS NULL THEN NULL
+                 ELSE clock_timestamp() + make_interval(hours => $5)
+               END,
+               $4::uuid)
        RETURNING id`,
-      [input.kind, input.senderId, hashToken(replyToken), input.ttlHours],
+      [
+        input.kind,
+        input.senderId,
+        hashToken(replyToken),
+        input.recipientId,
+        input.ttlHours,
+      ],
     );
     const threadId = created.rows[0]?.id;
     if (threadId === undefined) {
@@ -975,6 +1020,23 @@ export function registerThreadRoutes(
         }
         return reply.code(409).send({ error: 'thread already answered' });
       }
+      // A reply used to wake the other side with no credential at all, so the
+      // side that had just been answered held none for a thread it is now part
+      // of: it could not read the answer, and a `thread` conversation stopped
+      // after one turn (#909). Mint for the participant whose turn it now is.
+      // A mint that fails costs the token, never the reply.
+      let answerToken: string | null = null;
+      try {
+        answerToken = await mintReplyTokenFor(pool, state.id, toId, ttlHours);
+      } catch (error) {
+        request.log.warn(
+          {
+            threadId: state.id,
+            error: error instanceof Error ? error.message : String(error),
+          },
+          'reply token not minted',
+        );
+      }
       const wake = await notifyMessage(
         pool,
         doorbell,
@@ -991,6 +1053,10 @@ export function registerThreadRoutes(
           body,
           event: 'reply',
           threadId: state.id,
+          replyToken: answerToken,
+          // An ask takes exactly one answer, so its answer is not answerable.
+          // A `thread` stays open, so the woken side can carry on in it.
+          answerable: state.kind === 'thread',
         },
         request.log,
       );

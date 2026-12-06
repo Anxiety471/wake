@@ -75,9 +75,11 @@ the API, so the two payloads cannot share one hint (issue #96).
   gives `agent:<name>` with `fromAgent: <name>` beside it. `fromBotId` is never
   sent. Labelling a non-bot as `bot:` is a claim that Rakazo refuses when it
   requires a proven sender.
-- `ref` is `api-thread:<id>` for a `request`; it is empty for a plain message
-  **and for a `reply`**. A reply cannot be answered, so it must not look
-  answerable. The prefix is deliberately not the CLI's `thread:`: that id is in
+- `ref` is `api-thread:<id>` for a `request`; it is empty for a plain message,
+  **for the `reply` to an ask**, and for any `reply` whose thread cannot take
+  another message. A reply that nobody can answer must not look answerable: an
+  ask takes exactly one answer. A `kind: "thread"` conversation stays open, so
+  its replies do carry `api-thread:<id>` and can be answered turn after turn. The prefix is deliberately not the CLI's `thread:`: that id is in
   this API's store, and a routine that routes on `thread:` would run
   `wake --reply` against a folder that does not hold it
   ([#96](https://github.com/Anxiety471/wake/issues/96)). A bot with
@@ -96,8 +98,12 @@ the API, so the two payloads cannot share one hint (issue #96).
   thread's own state answers first (`409 thread closed`, `409 thread already
   answered`, `410 thread expired`) - and an expired token is `401 reply token
   expired`. With `WAKE_TTL_HOURS=0` the thread has no TTL, so the token has
-  none either. `null` for a plain message and for a `reply`, which
-  nobody can answer. A bot with no agent token exports it as
+  none either. `null` for a plain message, and for a reply when handing one over
+  failed - that costs the token, never the reply. A `reply` carries a fresh one
+  minted for the side it wakes, so the bot that was just answered can read the
+  answer and, on a `kind: "thread"` conversation, answer back; the holder is
+  recorded per thread, so a token handed to one side is never the other's. A bot
+  with no agent token exports it as
   `WAKE_REPLY_TOKEN` and runs `wake --reply <id> "…"`; the CLI posts it to
   `POST /threads/<id>/reply` in a header, never in `argv`
   ([#93](https://github.com/Anxiety471/wake/issues/93)).

@@ -342,9 +342,10 @@ async function askWithToken(
   token: string,
   to: string,
   body: string,
+  kind?: 'ask' | 'thread',
 ): Promise<{ thread: CreatedThread; replyToken: string; detail: string }> {
   const before = requests.length;
-  const thread = await ask(token, to, body);
+  const thread = await ask(token, to, body, kind);
   const payload = JSON.parse(requests[before]?.body ?? '{}');
   return {
     thread,
@@ -1054,5 +1055,130 @@ test('a dropped foreign proof is logged by reason, and its value never reaches t
     ).not.toContain('cmwbob');
   } finally {
     await logged.close();
+  }
+});
+
+// #909: a reply used to wake the other side with no credential at all, so the
+// side that had just been answered held none for a thread it was now part of.
+test('a reply hands the answered side a token for its own turn', async () => {
+  const alice = await register('alice');
+  await await register('bob');
+  const asked = await askWithToken(alice.token, 'bob', 'are you there?');
+  expect(
+    (await replyWithToken(asked.thread.threadId, asked.replyToken, 'yes'))
+      .statusCode,
+  ).toBe(201);
+
+  const wake = JSON.parse(requests.at(-1)?.body ?? '{}');
+  // The asker is woken with a credential for the thread it has just been
+  // answered in, so it can read the answer without an agent token.
+  expect(wake.event).toBe('reply');
+  expect(wake.from).toBe('bob');
+  expect(wake.to).toBe('alice');
+  expect(typeof wake.replyToken).toBe('string');
+  expect(wake.replyToken.length).toBeGreaterThan(20);
+  // Never in the text a routine logs.
+  expect(wake.detail).not.toContain(wake.replyToken);
+  // An ask takes one answer, so its answer is not answerable: no ref, no hint.
+  expect(wake.ref).toBe('');
+  expect(wake.detail).toBe(`reply on thread ${asked.thread.threadId}: yes`);
+
+  const read = await app.inject({
+    method: 'GET',
+    url: `/threads/${asked.thread.threadId}`,
+    headers: { 'x-wake-reply-token': wake.replyToken },
+  });
+  expect(read.statusCode).toBe(200);
+});
+
+test('a token minted for the answered side cannot answer the ask again', async () => {
+  const alice = await register('alice');
+  await await register('bob');
+  const asked = await askWithToken(alice.token, 'bob', 'once?');
+  expect(
+    (await replyWithToken(asked.thread.threadId, asked.replyToken, 'first'))
+      .statusCode,
+  ).toBe(201);
+
+  // Replaying the token that was already spent says the thread is answered,
+  // not that the credential is invalid: that is the honest reason.
+  const replay = await replyWithToken(
+    asked.thread.threadId,
+    asked.replyToken,
+    'second answer',
+  );
+  expect(replay.statusCode).toBe(409);
+  expect(replay.json().error).toBe('thread already answered');
+
+  // The fresh token belongs to the asker, and an asker cannot answer its own ask.
+  const wake = JSON.parse(requests.at(-1)?.body ?? '{}');
+  const ownAsk = await replyWithToken(
+    asked.thread.threadId,
+    String(wake.replyToken),
+    'mine',
+  );
+  expect(ownAsk.statusCode).toBe(409);
+  expect(ownAsk.json().error).toBe('the asker cannot answer its own ask');
+});
+
+test('a thread conversation keeps both sides able to answer, turn after turn', async () => {
+  const alice = await register('alice');
+  await await register('bob');
+  const opened = await askWithToken(alice.token, 'bob', 'standup?', 'thread');
+
+  expect(
+    (await replyWithToken(opened.thread.threadId, opened.replyToken, 'yes'))
+      .statusCode,
+  ).toBe(201);
+  const bobWake = JSON.parse(requests.at(-1)?.body ?? '{}');
+  // A thread stays open, so this reply IS answerable and names its thread.
+  expect(bobWake.ref).toBe(`api-thread:${opened.thread.threadId}`);
+  expect(bobWake.detail).toContain(`thread ${opened.thread.threadId}`);
+  expect(typeof bobWake.replyToken).toBe('string');
+
+  const back = await replyWithToken(
+    opened.thread.threadId,
+    String(bobWake.replyToken),
+    'on my way',
+  );
+  expect(back.statusCode).toBe(201);
+
+  const aliceWake = JSON.parse(requests.at(-1)?.body ?? '{}');
+  expect(aliceWake.ref).toBe(`api-thread:${opened.thread.threadId}`);
+  expect(typeof aliceWake.replyToken).toBe('string');
+  const again = await replyWithToken(
+    opened.thread.threadId,
+    String(aliceWake.replyToken),
+    'good',
+  );
+  expect(again.statusCode).toBe(201);
+});
+
+test('a reply that cannot mint its token still lands', async () => {
+  const alice = await register('alice');
+  await await register('bob');
+  const asked = await askWithToken(alice.token, 'bob', 'degraded?');
+  // Fail only the mint: the burn clears the hash first, so this trigger fires
+  // when the hash goes from NULL back to a value and touches nothing else.
+  await admin.query(`CREATE FUNCTION fail_909() RETURNS trigger AS $$
+                   BEGIN RAISE EXCEPTION 'mint refused for #909'; END;
+                   $$ LANGUAGE plpgsql`);
+  await admin.query(`CREATE TRIGGER fail_909_mint BEFORE UPDATE ON threads
+                      FOR EACH ROW WHEN (OLD.reply_token_hash IS NULL AND NEW.reply_token_hash IS NOT NULL)
+                      EXECUTE FUNCTION fail_909()`);
+  try {
+    const answered = await replyWithToken(
+      asked.thread.threadId,
+      asked.replyToken,
+      'still here',
+    );
+    // The credential was spent and the answer was stored: the token is a bonus.
+    expect(answered.statusCode).toBe(201);
+    expect(answered.json().seq).toBe(2);
+    const wake = JSON.parse(requests.at(-1)?.body ?? '{}');
+    expect(wake.replyToken).toBeNull();
+  } finally {
+    await admin.query('DROP TRIGGER IF EXISTS fail_909_mint ON threads');
+    await admin.query('DROP FUNCTION IF EXISTS fail_909()');
   }
 });
