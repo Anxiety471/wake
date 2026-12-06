@@ -1026,11 +1026,25 @@ export function registerThreadRoutes(
       // conversation that stays open it can answer back, and without this its payload
       // carries replyToken null (#909). An ask is 'answered' by this point, and the
       // mint only touches an open thread, so it yields nothing there.
-      const wakeReplyToken = await mintReplyTokenFor(pool, {
-        threadId: state.id,
-        agentId: toId,
-        ttlHours,
-      });
+      let wakeReplyToken: string | null = null;
+      try {
+        wakeReplyToken = await mintReplyTokenFor(pool, {
+          threadId: state.id,
+          agentId: toId,
+          ttlHours,
+        });
+      } catch (error) {
+        // The answer is already committed: a credential it could not mint is a
+        // tokenless wake, never a 500 that would make the sender retry an answer
+        // it already posted.
+        request.log.warn(
+          {
+            threadId: state.id,
+            error: error instanceof Error ? error.message : String(error),
+          },
+          'reply token not minted',
+        );
+      }
       const wake = await notifyMessage(
         pool,
         doorbell,
