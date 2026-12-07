@@ -356,6 +356,18 @@ The version lives in `bin/wake_config.py` (`VERSION`) and is sent as `User-Agent
   `main`.
 
 ### Fixed
+- **A reply token answers as its holder, not as the bot that did not open the thread (#909).**
+  Burning a reply token cleared `threads.reply_token_agent` in the same statement, and the route
+  then read the holder back from the row: with the column gone it fell to the pre-#909 inference
+  ("the participant who did not open the thread"), which in an open conversation is the wrong
+  bot. The reply was stored as that bot's, and the wake rang it instead of the peer that had just
+  written. A data-modifying CTE now captures the holder in the same statement, before the burn
+  applies, and the route uses that id and looks its name up separately; `RETURNING` on a `SET`
+  column reports the new value, so returning it would not have helped. The answer to an ask also
+  says `409 thread already answered` for the side that was woken with a token, instead of
+  blaming it for being the asker. Found while checking the deploy of #312; the regression only
+  reaches prod when #312 is installed.
+
 - **A reply wakes the other bot with a token it can actually use (#909).** A reply token was
   minted when a thread opened and shipped once, to the bot the ask was for. A `reply` then woke the
   asker with `replyToken: null`: the token that woke the replier was spent by the answer it posted, the

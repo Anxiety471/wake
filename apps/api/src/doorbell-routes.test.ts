@@ -359,6 +359,44 @@ test('a reply wakes the asker with a token it can answer back with', async () =>
   expect(body.status).toBe('open');
 });
 
+test('a reply token answers as its holder, not as the bot that did not open the thread', async () => {
+  const alice = await register('alice');
+  await register('bob');
+  const thread = await ask(alice.token, 'bob', 'one', 'thread');
+  // The wake that opened the conversation carries bob's token...
+  const opened = JSON.parse(requests[requests.length - 1]?.body ?? '{}');
+  expect(opened.to).toBe('bob');
+  expect(
+    (await replyWithToken(thread.threadId, String(opened.replyToken), 'two'))
+      .statusCode,
+  ).toBe(201);
+  // ...and bob's answer carries alice's, minted for her turn.
+  const answered = JSON.parse(requests[requests.length - 1]?.body ?? '{}');
+  expect(answered.to).toBe('alice');
+  const aliceToken = String(answered.replyToken ?? '');
+  expect(aliceToken.length).toBeGreaterThan(20);
+  expect(
+    (await replyWithToken(thread.threadId, aliceToken, 'three')).statusCode,
+  ).toBe(201);
+  // Burning the token clears the column that names its holder, so the reply that
+  // spends it must read the holder before the burn: the fallback inference names
+  // the participant who did not open the thread, which here is bob. Reading it
+  // afterwards stored alice's answer as bob's and rang alice, the sender.
+  const third = JSON.parse(requests[requests.length - 1]?.body ?? '{}');
+  expect(third.to).toBe('bob');
+  const detail = await app.inject({
+    method: 'GET',
+    url: '/threads/' + thread.threadId,
+    headers: bearer(alice.token),
+  });
+  const body: ThreadDetail = detail.json();
+  expect(body.messages.map((message) => message.from)).toEqual([
+    'alice',
+    'bob',
+    'alice',
+  ]);
+});
+
 test('the token a reply mints answers as the bot it was minted for', async () => {
   const alice = await register('alice');
   const bob = await register('bob');

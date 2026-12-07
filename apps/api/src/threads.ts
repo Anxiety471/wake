@@ -329,18 +329,39 @@ async function consumeReplyToken(
   | { ok: true; agent: AuthenticatedAgent }
   | { ok: false; status: number; error: string }
 > {
-  const burned = await pool.query(
-    `UPDATE threads
+  // The burn clears the column that names the token's holder, and RETURNING on the
+  // SET column reports the new value, so the holder has to be read in the same
+  // statement but before the update applies: a data-modifying CTE sees the row as
+  // it was. Reading it afterwards through replyTokenThread falls to the pre-#909
+  // inference ("the participant who did not open the thread"), which in an open
+  // conversation is the wrong bot: the answer would be stored as whoever did not
+  // open it, and the wake would ring that bot instead of the peer that replied (#909).
+  const burned = await pool.query<{ holder: string | null }>(
+    `WITH target AS (
+       SELECT id, reply_token_agent
+         FROM threads
+        WHERE id = $1::uuid
+          AND reply_token_hash = $2
+          AND (
+            reply_token_expires_at IS NULL
+            OR reply_token_expires_at > clock_timestamp()
+          )
+          -- A token handed to the side an ask was answered to reads the thread,
+          -- and that is all: burning it here would take the read away as well.
+          -- Such a token matches no row, and the refusal below says the round
+          -- is over (#909).
+          AND NOT (
+            kind = 'ask'
+            AND (status = 'answered' OR last_seq >= 2)
+          )
+     )
+     UPDATE threads t
         SET reply_token_hash = NULL,
             reply_token_expires_at = NULL,
             reply_token_agent = NULL
-      WHERE id = $1::uuid
-        AND reply_token_hash = $2
-        AND (
-          reply_token_expires_at IS NULL
-          OR reply_token_expires_at > clock_timestamp()
-        )
-      RETURNING id`,
+       FROM target
+      WHERE t.id = target.id
+      RETURNING target.reply_token_agent AS holder`,
     [threadId, hashToken(token)],
   );
   const row = await replyTokenThread(pool, threadId, ttlHours);
@@ -369,17 +390,39 @@ async function consumeReplyToken(
     }
     return { ok: false, status: 401, error: 'invalid reply token' };
   }
-  if (row.holder_id === null) {
+  // The token's owner is the row's recorded holder, never the inference: in a
+  // conversation that inference names the bot that did not open the thread.
+  const holderId = burned.rows[0]?.holder ?? row.holder_id;
+  if (holderId === null) {
+    return { ok: false, status: 404, error: 'not found' };
+  }
+  const holder =
+    holderId === row.holder_id
+      ? { name: row.holder_name ?? '', kind: row.holder_kind }
+      : await holderOf(pool, holderId);
+  if (holder === null) {
     return { ok: false, status: 404, error: 'not found' };
   }
   return {
     ok: true,
     agent: {
-      id: row.holder_id,
-      name: row.holder_name ?? '',
-      kind: row.holder_kind === 'mcp' ? 'mcp' : 'bot',
+      id: holderId,
+      name: holder.name,
+      kind: holder.kind === 'mcp' ? 'mcp' : 'bot',
     },
   };
+}
+
+// The bot a burnt token belonged to, read after the burn cleared the column.
+async function holderOf(
+  pool: Pool,
+  agentId: string,
+): Promise<{ name: string; kind: string | null } | null> {
+  const result = await pool.query<{ name: string; kind: string | null }>(
+    `SELECT name, kind FROM agents WHERE id = $1::uuid`,
+    [agentId],
+  );
+  return result.rows[0] ?? null;
 }
 
 type ReplyTokenRead =
