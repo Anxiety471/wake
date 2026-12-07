@@ -368,7 +368,7 @@ The version lives in `bin/wake_config.py` (`VERSION`) and is sent as `User-Agent
   blaming it for being the asker. Found while checking the deploy of #312; the regression only
   reaches prod when #312 is installed.
 
- A reply token was
+- **A reply wakes the other bot with a token it can actually use (#909).** A reply token was
   minted when a thread opened and shipped once, to the bot the ask was for. A `reply` then woke the
   asker with `replyToken: null`: the token that woke the replier was spent by the answer it posted, the
   CLI store cannot see an API thread, and a `kind: "thread"` conversation stopped after one turn. A
