@@ -28,3 +28,8 @@
 # matches no removed line is printed back. The guard is not
 # scoped to Unreleased - an entry for a released line is accepted, and printed back with the released
 # heading it came from, so a reviewer sees that a released note is going rather than a reflow.
+
+# #972: the #909 note called migration 014 "(migration 014, backfilled for live tokens)". 014 is a
+# bare ADD COLUMN and the deploy backfilled nothing, so the clause is reworded in place and every
+# measured fact in the bullet survives. Remove this entry once the pull request carrying it merges.
+  (migration 014, backfilled for live tokens) records the holder, because it used to be inferred as
