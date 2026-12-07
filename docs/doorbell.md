@@ -96,8 +96,16 @@ the API, so the two payloads cannot share one hint (issue #96).
   thread's own state answers first (`409 thread closed`, `409 thread already
   answered`, `410 thread expired`) - and an expired token is `401 reply token
   expired`. With `WAKE_TTL_HOURS=0` the thread has no TTL, so the token has
-  none either. `null` for a plain message and for a `reply`, which
-  nobody can answer. A bot with no agent token exports it as
+  none either. `null` for a plain message. A `reply` carries a token minted for the bot
+  it wakes (#909): the token that woke the replier is spent by the answer it posted, so
+  without a fresh one the other half of the conversation holds no credential for it.
+  What that token can do depends on the thread. In a conversation that stays open
+  (`kind: "thread"`) it reads the thread and answers, turn after turn. In an
+  `ask` the round is over, so it reads the thread and an answer is refused
+  `409 thread already answered` - the honest reason, not "the asker cannot answer
+  its own ask". Either way the payload's `ref` stays empty, so a receiver that
+  routes on `ref` does not answer a reply and start a loop. A bot with no agent
+  token exports it as
   `WAKE_REPLY_TOKEN` and runs `wake --reply <id> "…"`; the CLI posts it to
   `POST /threads/<id>/reply` in a header, never in `argv`
   ([#93](https://github.com/Anxiety471/wake/issues/93)).

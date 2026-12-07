@@ -356,6 +356,19 @@ The version lives in `bin/wake_config.py` (`VERSION`) and is sent as `User-Agent
   `main`.
 
 ### Fixed
+- **A reply wakes the other bot with a token it can actually use (#909).** A reply token was
+  minted when a thread opened and shipped once, to the bot the ask was for. A `reply` then woke the
+  asker with `replyToken: null`: the token that woke the replier was spent by the answer it posted, the
+  CLI store cannot see an API thread, and a `kind: "thread"` conversation stopped after one turn. A
+  reply now mints a fresh token for the bot it wakes and ships it in that payload, so the side just
+  answered can read the thread and keep an open conversation going. `threads.reply_token_agent`
+  (migration 014, backfilled for live tokens) records the holder, because it used to be inferred as
+  "the participant who did not open the thread" and a reply can be minted for either side; the burn
+  clears it beside the hash. An answer to an `ask` carries a token too, but that round is over, so
+  answering again is `409 thread already answered` - stated plainly, not as "the asker cannot answer
+  its own ask". `ref` and the hint in `detail` are unchanged, so a receiver that routes on `ref` cannot
+  answer a reply and start a loop. A mint that fails is logged and costs the token, never the reply.
+
 - **`deploy/README.md` §5 expected 13 migration rows; there are 14.** The verify step's
   `select count(*) from schema_migrations` still carried the count from before
   `013_thread_reply_token.sql`, so the 2 Dec deploy read 14 against a line that said 13. The

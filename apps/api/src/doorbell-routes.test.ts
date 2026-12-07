@@ -335,6 +335,102 @@ test('a reply wakes the asker', async () => {
   expect(requests[0]?.headers['idempotency-key']).toBe(answer.messageId);
 });
 
+// #909: the reply's recipient is woken with nothing to answer with otherwise: the
+// token that woke the replier is spent, and the CLI store cannot see an API thread.
+test('a reply wakes the asker with a token it can answer back with', async () => {
+  const alice = await register('alice');
+  const bob = await register('bob');
+  const thread = await ask(alice.token, 'bob', 'thinking', 'thread');
+  const { payload } = await replyAndReadPayload(
+    bob.token,
+    thread.threadId,
+    'one thought',
+  );
+  const token = String(payload.replyToken ?? '');
+  expect(token.length).toBeGreaterThan(20);
+  // The credential is top level; a routine that logs `detail` must not log it.
+  expect(String(payload.detail)).not.toContain(token);
+  expect(payload.threadId).toBe(thread.threadId);
+  // And it works: the asker answers back, with no agent token at all.
+  const back = await replyWithToken(thread.threadId, token, 'two thoughts');
+  expect(back.statusCode).toBe(201);
+  const body: ThreadReply = back.json();
+  expect(body.seq).toBe(3);
+  expect(body.status).toBe('open');
+});
+
+test('the token a reply mints answers as the bot it was minted for', async () => {
+  const alice = await register('alice');
+  const bob = await register('bob');
+  const thread = await ask(alice.token, 'bob', 'thinking', 'thread');
+  const { payload } = await replyAndReadPayload(
+    bob.token,
+    thread.threadId,
+    'one thought',
+  );
+  const token = String(payload.replyToken ?? '');
+  // It was minted for the asker, so it reads the thread it names...
+  const read = await readWithToken(thread.threadId, token);
+  expect(read.statusCode).toBe(200);
+  const detail: ThreadDetail = read.json();
+  expect(detail.createdBy).toBe('alice');
+  // ...and answers as alice; the route refuses the asker of an ask only, and this
+  // conversation stays open to both.
+  expect(
+    (await replyWithToken(thread.threadId, token, 'back')).statusCode,
+  ).toBe(201);
+});
+
+test('a reply to an ask ships a read-only token: it reads, the answer is 409', async () => {
+  const alice = await register('alice');
+  const bob = await register('bob');
+  const thread = await ask(alice.token, 'bob', 'question');
+  const { payload } = await replyAndReadPayload(
+    bob.token,
+    thread.threadId,
+    'the answer',
+  );
+  // The round is over, so the token cannot answer: that 409 is honest. What it
+  // buys a bot with no agent token is the ability to read the thread it was just
+  // woken in, and ref stays empty so a ref-routing receiver never fires.
+  const token = String(payload.replyToken ?? '');
+  expect(token.length).toBeGreaterThan(20);
+  expect(payload.ref).toBe('');
+  const read = await readWithToken(thread.threadId, token);
+  expect(read.statusCode).toBe(200);
+  const again = await replyWithToken(thread.threadId, token, 'again');
+  expect(again.statusCode).toBe(409);
+  expect(again.json().error).toBe('thread already answered');
+});
+
+test('a reply whose token cannot be minted still answers 201 and wakes', async () => {
+  const alice = await register('alice');
+  const bob = await register('bob');
+  const thread = await ask(alice.token, 'bob', 'thinking', 'thread');
+  // The answer is committed before the mint runs, so a mint that fails must not
+  // turn a stored reply into a 500 the sender would retry: tokenless is the
+  // fallback, exactly as a send with no proof already behaves.
+  await admin.query(
+    "CREATE OR REPLACE FUNCTION tmp_block_mint() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'mint blocked'; END $$;",
+  );
+  await admin.query(
+    'CREATE TRIGGER tmp_block_mint BEFORE UPDATE ON threads FOR EACH ROW WHEN (NEW.reply_token_agent IS NOT NULL AND OLD.reply_token_agent IS DISTINCT FROM NEW.reply_token_agent) EXECUTE FUNCTION tmp_block_mint()',
+  );
+  try {
+    const { reply, payload, woke } = await replyAndReadPayload(
+      bob.token,
+      thread.threadId,
+      'one thought',
+    );
+    expect(reply.seq).toBe(2);
+    expect(payload.replyToken).toBeNull();
+    expect(woke).toBe(1);
+  } finally {
+    await admin.query('DROP TRIGGER tmp_block_mint ON threads');
+    await admin.query('DROP FUNCTION tmp_block_mint()');
+  }
+});
+
 // #93: the bot a doorbell wakes holds no agent token. The API mints one reply
 // token when it opens the thread, keeps only the sha256, and ships the plaintext
 // once in that bot's payload; the reply route accepts it for that thread, once.
@@ -351,6 +447,25 @@ async function askWithToken(
     replyToken: String(payload.replyToken ?? ''),
     detail: String(payload.detail ?? ''),
   };
+}
+
+// A reply rings the asker, so its payload is the one that says whether the woken bot
+// holds a credential for the thread (#909).
+async function replyAndReadPayload(
+  token: string,
+  threadId: string,
+  body: string,
+): Promise<{
+  reply: ThreadReply;
+  payload: Record<string, unknown>;
+  woke: number;
+}> {
+  const before = requests.length;
+  const answered = await reply(token, threadId, body);
+  // The ask rang the recipient; the reply rings the asker. The last request is
+  // therefore the one that woke the bot this payload is for.
+  const payload = JSON.parse(requests[requests.length - 1]?.body ?? '{}');
+  return { reply: answered, payload, woke: requests.length - before };
 }
 
 function replyWithToken(threadId: string, replyToken: string, body: string) {
