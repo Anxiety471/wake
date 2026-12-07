@@ -4,7 +4,7 @@
 
 ```
 POST $WAKE_API_BASE/<bot-id>/webhook
-Authorization: Bearer <contents of $WAKE_KEY_DIR/<bot-id>.key>
+Authorization: Bearer <contents of $WAKE_KEY_DIR/<bot-id>.key>   # the webhook key, not an agent token
 Content-Type: application/json
 Idempotency-Key: <32 hex chars: sha256(bot-id|source|event|detail|unix_time//600)>
 User-Agent: wake-cli/2.1
@@ -23,6 +23,11 @@ User-Agent: wake-cli/2.1
   "time":      "2026-01-31T12:00:00+0000"
 }
 ```
+
+The Bearer is the recipient's webhook key, and this route is the only one that reads it. The wake API
+(`WAKE_API`, a different base) keeps agent tokens in its own store and answers `401` for a webhook key on
+every authenticated route, so `WAKE_AGENT_TOKEN` must hold the token `POST /agents` returned for that bot, never the
+contents of a `.key` file (#301).
 
 `silent` is the rule as data, so a receiver does not have to infer it from prose: when one bot wakes
 another, the human should see that a message arrived, not the answer to it. The CLI also appends the

@@ -25,7 +25,7 @@ The name `wake` is generic and may collide with other commands or packages. Run 
 ```
 
 - **Registry** — `bots.tsv`, one bot per line, tab-separated: `alias  id  name  open|private  role`. See [`bots.example.tsv`](bots.example.tsv).
-- **Keys** — one webhook key per bot, stored as `<bot-id>.key` (mode 600) in `WAKE_KEY_DIR`. A key only lets you wake that one bot.
+- **Keys** — one webhook key per bot, stored as `<bot-id>.key` (mode 600) in `WAKE_KEY_DIR`. A key only lets you wake that one bot: it is the receiving platform's webhook credential, not an agent token. It authenticates `POST $WAKE_API_BASE/<bot-id>/webhook` and no other route, the wake API (`WAKE_API`) never reads it, and presenting it as `WAKE_AGENT_TOKEN` earns a `401` from every route there that reads a token. That token is a different secret, the one `POST /agents` returned for the bot (#301).
 - **Threads** — append-only JSONL files under `$WAKE_STATE_DIR/threads/`, shared by everything on the host.
 - **Inboxes** — an agent session can register `$WAKE_STATE_DIR/inbox/<hash>.jsonl` (via `wake-inbox-io`) and export `WAKE_INBOX`; replies to its asks are appended there, and a session extension can inject them as the next message. The extension itself is not part of this repo.
 - **Host / guest** — wake runs either on the host that owns the state directory, or in a guest (a bot's sandbox, a container) that reaches the host through `WAKE_HOSTOPS`, an executable that runs one shell command on the host.
@@ -111,7 +111,7 @@ cp config.example.env ~/.config/wake/config.env   # then set WAKE_API_BASE etc.
 wake --list
 ```
 
-Put each bot's webhook key in `~/.config/wake/<bot-id>.key` (`chmod 600`), or let `wake --setup <bot>` create it through your key helper (below).
+Put each bot's webhook key in `~/.config/wake/<bot-id>.key` (`chmod 600`), or let `wake --setup <bot>` create it through your key helper (below). That file holds the webhook key only: it is what `wake` presents to `POST $WAKE_API_BASE/<bot-id>/webhook`, and it is not the bot's agent token, which the wake API issues separately and `WAKE_AGENT_TOKEN` carries.
 
 ### Every bot needs its own copy
 
@@ -334,7 +334,7 @@ wake --setup engineer            # mint a key via $WAKE_KEY_HELPER, save it 600,
 wake --setup engineer --rotate   # replace it (the old key stops working)
 ```
 
-If no key is saved and no key helper is reachable, wake exits with a clear message naming the missing file and the command an admin should run.
+If no key is saved and no key helper is reachable, wake exits with a clear message naming the missing file and the command an admin should run. The key it writes wakes that bot's webhook; it is not an agent token and does not belong in `WAKE_AGENT_TOKEN`.
 
 Each mint appends one line to `$WAKE_KEY_DIR/wake-rotations.jsonl`: time, bot, key prefix, the claimed
 `source`, and `sender` with `sender_proof` - the bot id the platform exported into that run, marked
