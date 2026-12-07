@@ -346,6 +346,14 @@ async function consumeReplyToken(
             reply_token_expires_at IS NULL
             OR reply_token_expires_at > clock_timestamp()
           )
+          -- A token handed to the side an ask was answered to reads the thread,
+          -- and that is all: burning it here would take the read away as well.
+          -- Such a token matches no row, and the refusal below says the round
+          -- is over (#909).
+          AND NOT (
+            kind = 'ask'
+            AND (status = 'answered' OR last_seq >= 2)
+          )
      )
      UPDATE threads t
         SET reply_token_hash = NULL,
@@ -381,13 +389,6 @@ async function consumeReplyToken(
       }
     }
     return { ok: false, status: 401, error: 'invalid reply token' };
-  }
-  // A token now reaches the side an ask was answered to as well (#909), so the
-  // round being over has to be said here: without it that bot's second answer
-  // meets 'the asker cannot answer its own ask', which blames the bearer for
-  // being the asker. It reads the thread either way; it just cannot add to it.
-  if (row.kind === 'ask' && (row.status === 'answered' || row.last_seq >= 2)) {
-    return { ok: false, status: 409, error: 'thread already answered' };
   }
   // The token's owner is the row's recorded holder, never the inference: in a
   // conversation that inference names the bot that did not open the thread.
